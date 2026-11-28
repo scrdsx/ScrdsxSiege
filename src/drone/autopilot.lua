@@ -22,8 +22,11 @@ local lp = Players.LocalPlayer
 local Pilot = {
 	Enabled = false, AutoAcquire = true, Method = "Direct", AimAt = "Torso", Lead = true,
 	Cone = 70, Range = 2500, Gain = 5, MaxStep = 90, InvertPitch = false, TurnRate = 360, SpeedPct = 100, Highlight = true,
-	Target = nil, Info = "off",
+	-- missile dodge: works whenever you fly, autopilot on or off (it takes the drone for the dodge, then hands it back)
+	Dodge = true, DodgeHorizon = 2.5, DodgeDive = true,
+	Target = nil, Info = "off", Dodging = false,
 }
+local Missiles = __import("drone/missiles")
 Pilot.Methods = { "Direct", "Mouse" }
 Pilot.AimParts = { "Torso", "Feet", "Head" }
 
@@ -204,9 +207,9 @@ local function turnToward(look, dir, dt)
 end
 
 -- writes heading into the body: AlignOrientation target, CFrame rotation, zero spin, velocity at the drone's speed limit
-local function steerDirect(body, look, dir, dt)
-	local heading = turnToward(look, dir, dt)
-	local speed = speedLimit(body) * math.clamp(Pilot.SpeedPct, 10, 150) / 100
+local function steerDirect(body, look, dir, dt, turnMul, minPct)
+	local heading = turnToward(look, dir, dt * (turnMul or 1))
+	local speed = speedLimit(body) * math.clamp(math.max(Pilot.SpeedPct, minPct or 0), 10, 150) / 100
 	local up = math.abs(heading.Y) > 0.98 and body.CFrame.LookVector or Vector3.yAxis -- avoid a degenerate up vector
 	local rot = CFrame.lookAt(Vector3.zero, heading, up)
 	local fo = body:FindFirstChild("FlightOrientation")
@@ -215,6 +218,27 @@ local function steerDirect(body, look, dir, dt)
 	body.AssemblyAngularVelocity = Vector3.zero
 	body.AssemblyLinearVelocity = heading * speed
 	return speed
+end
+
+-- Dodge: break perpendicular to the missile's line of sight, on the side we are already sliding toward (keeps our speed
+-- across its path, which is what makes a homing missile overshoot), diving if there is room under us
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+local function dodgeHeading(body, m)
+	local pos = body.Position
+	local los = (pos - m.pos).Unit
+	local v = body.AssemblyLinearVelocity
+	local side = v - los * v:Dot(los)
+	if side.Magnitude < 5 then
+		side = los:Cross(Vector3.yAxis)
+		if side.Magnitude < 1e-3 then side = Vector3.xAxis end
+	end
+	side = side.Unit
+	if Pilot.DodgeDive then
+		rayParams.FilterDescendantsInstances = { body.Parent or body }
+		if not workspace:Raycast(pos, Vector3.new(0, -60, 0), rayParams) then side = (side - Vector3.yAxis * 0.35).Unit end
+	end
+	return side
 end
 
 -- HIGHLIGHT ----------------------------------------------------------------------------------------------------------------------
@@ -272,7 +296,7 @@ end
 
 -- Mouse runs on Heartbeat (input feeds the next frame), Direct on PreSimulation (right before the physics step)
 local function stepMouse(dt)
-	if Pilot.Method ~= "Mouse" then return end
+	if Pilot.Method ~= "Mouse" or Pilot.Dodging then return end
 	local _, look, dir, src = resolve(dt)
 	if not dir then return end
 	steerMouse(look, dir)
@@ -288,6 +312,24 @@ local function stepDirect(dt)
 	report(look, dir, src, speed)
 end
 
+-- PreSimulation: a missile threat wins over everything, else normal Direct steering
+local function stepPre(dt)
+	if Pilot.Dodge and flying() then
+		local body = droneBody()
+		if body then
+			local m, t, miss = Missiles.Threat(body.Position, body.AssemblyLinearVelocity, Pilot.DodgeHorizon)
+			if m then
+				Pilot.Dodging = true
+				steerDirect(body, currentLook(body), dodgeHeading(body, m), dt, 2, 100)
+				Pilot.Info = ("DODGING %s  %.1f s out  miss %d st"):format(m.kind, t, miss)
+				return
+			end
+		end
+	end
+	Pilot.Dodging = false
+	stepDirect(dt)
+end
+
 local function guarded(fn)
 	return function(dt)
 		local ok, err = pcall(fn, dt)
@@ -298,12 +340,22 @@ end
 local beat, presim
 function Pilot.Start()
 	if beat then return end
+	Missiles.Start()
 	beat = RunService.Heartbeat:Connect(guarded(stepMouse))
-	presim = RunService.PreSimulation:Connect(guarded(stepDirect))
+	presim = RunService.PreSimulation:Connect(guarded(stepPre))
+end
+
+-- one line for the menu: missiles in the air + any Su-27 event names we have not mapped yet
+function Pilot.MissileInfo()
+	local u = {}
+	for k, n in pairs(Missiles.Unknown) do u[#u + 1] = k .. "x" .. n end
+	return ("%d in the air%s"):format(Missiles.Count(), #u > 0 and ("  | Su27: " .. table.concat(u, " ")) or "")
 end
 
 function Pilot.Destroy()
 	Pilot.Enabled = false
+	Pilot.Dodging = false
+	Missiles.Destroy()
 	if beat then beat:Disconnect(); beat = nil end
 	if presim then presim:Disconnect(); presim = nil end
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end

@@ -29,6 +29,12 @@ return function(ctx)
 	t:Toggle({ Name = "Invert pitch (Mouse, if it dives when it should climb)", Default = Pilot.InvertPitch, Callback = function(v) Pilot.InvertPitch = v end })
 	local lInfo = t:Label({ Name = "Status", Value = Pilot.Info })
 
+	t:Section("Missile dodge")
+	t:Toggle({ Name = "Dodge missiles (autopilot on or off)", Default = Pilot.Dodge, Callback = function(v) Pilot.Dodge = v end })
+	t:Slider({ Name = "React this early", Min = 0.5, Max = 6, Step = 0.25, Default = Pilot.DodgeHorizon, Suffix = " s", Callback = function(v) Pilot.DodgeHorizon = v end })
+	t:Toggle({ Name = "Dive while dodging (if there is room)", Default = Pilot.DodgeDive, Callback = function(v) Pilot.DodgeDive = v end })
+	local lMissiles = t:Label({ Name = "Missiles", Value = Pilot.MissileInfo() })
+
 	Pilot.MenuOpen = function() return win.visible end -- never move the mouse while the menu is open
 	safe("autopilot", Pilot.Start)
 	table.insert(win.conns, UIS.InputBegan:Connect(function(i)
@@ -41,6 +47,7 @@ return function(ctx)
 		while ctx.alive() do
 			task.wait(0.3)
 			pcall(function() lInfo:Set(Pilot.Info) end)
+			pcall(function() lMissiles:Set(Pilot.MissileInfo()) end)
 		end
 	end)
 end

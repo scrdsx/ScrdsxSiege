@@ -4,7 +4,7 @@
 local env = getgenv and getgenv() or _G
 local BASE = env.SSiegeBase or "https://raw.githubusercontent.com/scrdsx/ScrdsxSiege/main/"
 local LOCAL = env.SSiegeLocal
-local MODULES = { "core/config", "core/hud", "core/icons", "core/loading", "core/logo", "core/sfx", "drone/autopilot", "tabs/configs", "tabs/drone", "tabs/settings", "tabs/visuals", "ui/base", "ui/colorpicker", "ui/controls", "ui/init", "ui/module", "ui/theme", "ui/window", "visuals/esp", "main" } -- written by build.py (every file in src/); main last
+local MODULES = { "core/config", "core/hud", "core/icons", "core/loading", "core/logo", "core/sfx", "drone/autopilot", "drone/missiles", "tabs/configs", "tabs/drone", "tabs/settings", "tabs/visuals", "ui/base", "ui/colorpicker", "ui/controls", "ui/init", "ui/module", "ui/theme", "ui/window", "visuals/esp", "main" } -- written by build.py (every file in src/); main last
 
 -- raw.githubusercontent.com caches files for ~5 minutes (and some executors cache on top), so a plain
 -- fetch can hand back an old release. Pin to the latest commit SHA instead: those URLs never go stale.

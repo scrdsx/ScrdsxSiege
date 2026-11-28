@@ -1,0 +1,13 @@
+# Scrdsx Siege
+
+Script for Drone Siege (Roblox, War Interactive), on the same Mocha GUI as ScrdsxScript / Scrdsx Reload.
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/scrdsx/ScrdsxSiege/main/loader.lua?t=" .. os.time()))()
+```
+
+- **Drone:** autopilot for Operators: locks an enemy player and steers your drone into them (mouse-driven or injected rotation, lead on moving targets, lock / release keys)
+- **Visuals:** player ESP (enemy = the other team)
+- **Settings / Configs:** theme, sounds, saved configs
+
+`python build.py` writes the module list into loader.lua and bundles `dist/ScrdsxSiege.lua`. Probes live in `tools/probes`.

@@ -1,0 +1,45 @@
+-- Drone tab: autopilot that flies your drone into an enemy player.
+local UIS = game:GetService("UserInputService")
+local Pilot = __import("drone/autopilot")
+
+return function(ctx)
+	local win, safe = ctx.win, ctx.safe
+	local t = win:Tab("Drone", { Section = "Combat", Icon = 4 })
+
+	local m = t:Module({ Name = "Drone autopilot", Default = false, Callback = function(on)
+		Pilot.Enabled = on
+		if on then win:Notify("Autopilot on: launch a drone, it locks the enemy closest to where you fly and steers into them", 4, "success") end
+	end })
+	m:Label({ Name = "What it does", Value = "steers your drone into an enemy player; throttle stays yours" })
+	m:Toggle({ Name = "Lock targets by itself", Default = Pilot.AutoAcquire, Callback = function(v) Pilot.AutoAcquire = v end })
+	local relockKey = m:Keybind({ Name = "Lock nearest / switch target", Default = Enum.KeyCode.T })
+	local releaseKey = m:Keybind({ Name = "Release target", Default = Enum.KeyCode.G })
+	m:Choice({ Name = "Hit", Options = Pilot.AimParts, Default = Pilot.AimAt, Callback = function(v) Pilot.AimAt = v end })
+	m:Toggle({ Name = "Lead moving targets", Default = Pilot.Lead, Callback = function(v) Pilot.Lead = v end })
+	m:Slider({ Name = "Lock cone", Min = 10, Max = 180, Step = 5, Default = Pilot.Cone, Suffix = "°", Callback = function(v) Pilot.Cone = v end })
+	m:Slider({ Name = "Max range", Min = 200, Max = 8000, Step = 100, Default = Pilot.Range, Suffix = " st", Callback = function(v) Pilot.Range = v end })
+	m:Toggle({ Name = "Highlight the target", Default = Pilot.Highlight, Callback = function(v) Pilot.Highlight = v end })
+
+	t:Section("Steering")
+	t:Choice({ Name = "Method (Inject if Mouse does nothing)", Options = Pilot.Methods, Default = Pilot.Method, Callback = function(v) Pilot.Method = v end })
+	t:Slider({ Name = "Mouse gain (lower if it wobbles)", Min = 0.5, Max = 20, Step = 0.5, Default = Pilot.Gain, Suffix = " px/°", Callback = function(v) Pilot.Gain = v end })
+	t:Slider({ Name = "Max mouse step", Min = 10, Max = 300, Step = 10, Default = Pilot.MaxStep, Suffix = " px", Callback = function(v) Pilot.MaxStep = v end })
+	t:Toggle({ Name = "Invert pitch (if it dives when it should climb)", Default = Pilot.InvertPitch, Callback = function(v) Pilot.InvertPitch = v end })
+	t:Slider({ Name = "Inject turn rate", Min = 30, Max = 720, Step = 10, Default = Pilot.TurnRate, Suffix = " °/s", Callback = function(v) Pilot.TurnRate = v end })
+	local lInfo = t:Label({ Name = "Status", Value = Pilot.Info })
+
+	Pilot.MenuOpen = function() return win.visible end -- never move the mouse while the menu is open
+	safe("autopilot", Pilot.Start)
+	table.insert(win.conns, UIS.InputBegan:Connect(function(i)
+		if i.UserInputType ~= Enum.UserInputType.Keyboard or UIS:GetFocusedTextBox() then return end
+		if relockKey:IsListening() or releaseKey:IsListening() then return end
+		if relockKey:Get() == i.KeyCode then Pilot.Relock() end
+		if releaseKey:Get() == i.KeyCode then Pilot.Release() end
+	end))
+	task.spawn(function()
+		while ctx.alive() do
+			task.wait(0.3)
+			pcall(function() lInfo:Set(Pilot.Info) end)
+		end
+	end)
+end

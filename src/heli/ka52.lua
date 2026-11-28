@@ -22,12 +22,21 @@ local lp = Players.LocalPlayer
 local Heli = {
 	Enabled = false, AutoAcquire = true, Targets = "Both", AimAt = "Torso", Lead = true,
 	Fov = 45, Range = 5000, GunCone = 0.7, IglaOverride = true, Highlight = true,
+	-- auto fire: cannon while the target is in the gun cone, in range and in sight; Igla at aircraft; Vikhr optional
+	AutoGun = true, GunRange = 2500, AutoIgla = true, AutoAtgm = false,
+	-- autopilot: hunts the nearest enemy anywhere, flies there by moving the mouse (the Ka-52 flies where the camera
+	-- looks) and holds W/S for height; parks at Standoff and keeps the nose on the target
+	Autopilot = false, Standoff = 700, CruiseAgl = 45, MaxKmh = 280,
 	Target = nil, Info = "off",
 }
+local UIS = game:GetService("UserInputService")
+local VIM = game:GetService("VirtualInputManager")
 Heli.TargetModes = { "Both", "Players", "Aircraft" }
 Heli.AimParts = { "Torso", "Head" }
 
 local GUN_SPEED, ATGM_SPEED = 1960, 1200
+local remote -- Ka52System.Remote, set by the hook
+local conns = {}
 local IGLA_RANGE = 5200
 
 -- MY HELI -----------------------------------------------------------------------------------------------------------------------
@@ -149,6 +158,113 @@ local function showTarget(inst)
 	if hl.Adornee ~= inst then hl.Adornee = inst end
 end
 
+-- AUTOPILOT ---------------------------------------------------------------------------------------------------------------------
+-- Ka52Client: flight heading = camera look (v_u_20) unless in gunner view; mouse delta turns it 0.0026 rad per pixel
+-- (x+ = right, y+ = nose down); target pitch = asin(look.Y) * 0.85 (nose down = speed up). W / S move the collective, and
+-- the client drops a key unless UserInputService:IsKeyDown is true, so the keys go through VirtualInputManager.
+local MOUSE_RAD = 0.0026
+local held = {}
+local function hold(key, down)
+	if (held[key] or false) == down then return end
+	held[key] = down or nil
+	pcall(function() VIM:SendKeyEvent(down, key, false, game) end)
+end
+local function releaseKeys()
+	for k in pairs(held) do pcall(function() VIM:SendKeyEvent(false, k, false, game) end) end
+	held = {}
+end
+
+local function debugField(name) -- from the game's own "Ka52Debug" player attribute (V km/h, agl m, mode)
+	local s = lp:GetAttribute("Ka52Debug")
+	return type(s) == "string" and s:match(name .. "=(%S+)") or nil
+end
+
+local focused = true
+conns[#conns + 1] = UIS.WindowFocused:Connect(function() focused = true end)
+conns[#conns + 1] = UIS.WindowFocusReleased:Connect(function() focused = false end)
+local function canMouse()
+	if not (focused and mousemoverel) then return false end
+	if isrbxactive then local ok, a = pcall(isrbxactive); if ok and a == false then return false end end
+	if UIS:GetFocusedTextBox() then return false end
+	if Heli.MenuOpen and Heli.MenuOpen() then return false end
+	return true
+end
+
+local function wrap(a) return (a + math.pi) % (2 * math.pi) - math.pi end
+local function yawOf(v) return math.atan2(-v.X, -v.Z) end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function fly(c)
+	if debugField("mode") == "gunner" then Heli.APInfo = "gunner view: flight is frozen, switch back"; releaseKeys(); return end
+	local root = cur.root
+	local pos, vel = root.Position, root.AssemblyLinearVelocity
+	local cam = workspace.CurrentCamera.CFrame.LookVector
+	local flat = Vector3.new(c.pos.X - pos.X, 0, c.pos.Z - pos.Z)
+	local dist = flat.Magnitude
+	-- speed: close to Standoff and stop there; m/s like the game (0.28 m per stud)
+	local maxMs = Heli.MaxKmh / 3.6
+	local want = math.clamp((dist - Heli.Standoff) * 0.28 * 0.25, -12, maxMs)
+	local fwd = Vector3.new(cam.X, 0, cam.Z)
+	fwd = fwd.Magnitude > 0.01 and fwd.Unit or Vector3.zAxis
+	local have = vel:Dot(fwd) * 0.28
+	local pitch = math.clamp(-(want - have) * 0.025 - want * 0.004, -0.5, 0.3)
+	local desYaw = dist > 1 and yawOf(flat) or yawOf(fwd)
+	local dx = math.clamp(wrap(yawOf(cam) - desYaw) / MOUSE_RAD * 0.5, -150, 150)
+	local dy = math.clamp((math.asin(math.clamp(cam.Y, -1, 1)) - pitch) / MOUSE_RAD * 0.5, -150, 150)
+	if math.abs(dx) < 0.5 then dx = 0 end
+	if math.abs(dy) < 0.5 then dy = 0 end
+	if (dx ~= 0 or dy ~= 0) and canMouse() then pcall(mousemoverel, dx, dy) end
+	-- height: hold CruiseAgl above the ground, climb over anything in the way ahead
+	local agl = tonumber(debugField("agl")) or Heli.CruiseAgl
+	rayParams.FilterDescendantsInstances = { cur.heli, c.key }
+	local ahead = vel.Magnitude > 5 and workspace:Raycast(pos, vel.Unit * math.clamp(vel.Magnitude * 3, 150, 600), rayParams)
+	local err = Heli.CruiseAgl - agl
+	local up, down = err > 6 or ahead ~= nil, err < -6 and not ahead
+	hold(Enum.KeyCode.W, up)
+	hold(Enum.KeyCode.S, down)
+	Heli.APInfo = ("AP: %d st to go, %d/%d km/h, agl %d m%s"):format(dist, have * 3.6, want * 3.6, agl, ahead and ", CLIMBING (obstacle)" or "")
+end
+
+-- AUTO FIRE ---------------------------------------------------------------------------------------------------------------------
+local gunOn, lastIgla, lastAtgm = false, 0, 0
+local function setGun(on)
+	if gunOn == on or not remote then return end
+	gunOn = on
+	pcall(function() remote:FireServer("Gun", on) end)
+end
+
+local function inSight(from, c)
+	rayParams.FilterDescendantsInstances = { cur.heli, c.key }
+	return workspace:Raycast(from, c.pos - from, rayParams) == nil
+end
+
+local function autoFire(c)
+	local root = cur.root
+	local heli = cur.heli
+	local dist = (c.pos - root.Position).Magnitude
+	local dir = intercept(root.Position, root.AssemblyLinearVelocity, c, GUN_SPEED)
+	local inCone = dir:Dot(root.CFrame.LookVector) >= Heli.GunCone
+	local sight = inSight(root.Position, c)
+	local reloading = (heli:GetAttribute("GunReloadUntil") or 0) > workspace:GetServerTimeNow()
+	setGun(Heli.AutoGun and inCone and sight and dist <= Heli.GunRange and not reloading and (heli:GetAttribute("AmmoGUN") or 0) > 0)
+	local now = os.clock()
+	if Heli.AutoIgla and c.air and sight and dist <= IGLA_RANGE and dist > 60 and now - lastIgla > 2.5 and (heli:GetAttribute("AmmoIGLA") or 0) > 0 then
+		lastIgla = now
+		pcall(function() remote:FireServer("Fire", "IGLA", nil, c.key) end)
+	end
+	if Heli.AutoAtgm and not c.air and inCone and sight and dist <= 4000 and now - lastAtgm > 1.5 and (heli:GetAttribute("AmmoATGM") or 0) > 0 then
+		lastAtgm = now
+		pcall(function() remote:FireServer("Fire", "ATGM", (c.pos - root.Position).Unit) end)
+	end
+end
+
+local function stopAll()
+	setGun(false)
+	releaseKeys()
+end
+
 local function step()
 	cur.target = nil
 	local heli = Heli.Enabled and myHeli()
@@ -157,6 +273,7 @@ local function step()
 	if not (heli and cur.root) then
 		Heli.Target = nil
 		showTarget(nil)
+		stopAll()
 		Heli.Info = Heli.Enabled and "waiting for your Ka-52" or "off"
 		return
 	end
@@ -172,23 +289,30 @@ local function step()
 		forcePick = false
 		local c = pick(origin, look, list, true)
 		if c then locked = c; Heli.Target = c.key end
-	elseif not locked and Heli.AutoAcquire then
-		local c = pick(origin, look, list, false)
+	elseif not locked and (Heli.AutoAcquire or Heli.Autopilot) then
+		-- the autopilot hunts: anyone in range, not only inside the camera cone
+		local c = pick(origin, look, list, Heli.Autopilot)
 		if c then locked = c; Heli.Target = c.key end
 	end
 	showTarget(locked and locked.key)
-	if not locked then Heli.Info = ("in Ka-52, %d enemies, no target"):format(#list); return end
+	if not locked then
+		stopAll()
+		Heli.Info = ("in Ka-52, %d enemies in range, no target%s"):format(#list, Heli.Autopilot and " (AP holding)" or "")
+		return
+	end
 	cur.target = locked
+	if Heli.Autopilot then fly(locked) else releaseKeys() end
+	autoFire(locked)
 	local dist = (locked.pos - cur.root.Position).Magnitude
 	local nose = cur.root.CFrame.LookVector
 	local off = angleTo(nose, locked.pos - cur.root.Position)
 	local inCone = nose:Dot((locked.pos - cur.root.Position).Unit) >= Heli.GunCone
-	Heli.Info = ("-> %s%s  %d st  %.0f° off nose%s"):format(locked.name, locked.air and " (air)" or "", dist, off,
-		inCone and "" or "  TURN TOWARD IT")
+	Heli.Info = ("-> %s%s  %d st  %.0f° off nose%s%s%s"):format(locked.name, locked.air and " (air)" or "", dist, off,
+		inCone and "" or "  TURN TOWARD IT", gunOn and "  FIRING" or "",
+		Heli.Autopilot and Heli.APInfo and ("\n" .. Heli.APInfo) or "")
 end
 
 -- THE HOOK ----------------------------------------------------------------------------------------------------------------------
-local remote
 local function aimFrom(origin, speed)
 	local c = cur.target
 	if not (c and cur.root and typeof(origin) == "Vector3") then return nil end
@@ -251,8 +375,10 @@ end
 
 function Heli.Destroy()
 	Heli.Enabled = false
+	pcall(stopAll)
 	cur.target = nil
 	if beat then beat:Disconnect(); beat = nil end
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	if hl then pcall(function() hl:Destroy() end); hl = nil end
 end
 

@@ -6,7 +6,7 @@ Script for Drone Siege (Roblox, War Interactive), on the same Mocha GUI as Scrds
 loadstring(game:HttpGet("https://raw.githubusercontent.com/scrdsx/ScrdsxSiege/main/loader.lua?t=" .. os.time()))()
 ```
 
-- **Drone:** autopilot for Operators: locks an enemy player and steers your drone into them (mouse-driven or injected rotation, lead on moving targets, lock / release keys)
+- **Drone:** autopilot for Operators: locks an enemy player and steers your drone into them (Direct: flies the client-simulated drone body at its own speed limit; or Mouse: moves the mouse; lead on moving targets, lock / release keys)
 - **Visuals:** player ESP (enemy = the other team)
 - **Settings / Configs:** theme, sounds, saved configs
 

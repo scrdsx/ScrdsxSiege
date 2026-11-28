@@ -1,19 +1,18 @@
--- Drone autopilot (Operators): while you fly a drone it locks an enemy player and steers the drone into them.
--- What the drone dump (drone_report, 2026-11-28) established:
---   * flying = player attribute ActiveDroneId is set and the camera is Scriptable
---   * the game's steering state is the player attribute InputRotation (a CFrame at the origin whose LookVector is where the
---     drone is told to go), written every frame by the game, and sent to the server as
---     FPV.Input(session, counter, throttle, InputRotation) about 20 times a second
---   * the client reports its own impacts (FPV.ContactReport with the drone CFrame), so the drone is simulated on the client
---   * ReplicatedStorage.FPV.DroneSession has GetDrone() / GetSeat()
---   * enemies are the other Roblox Team (Operators vs Defenders)
--- Two ways to steer:
---   "Mouse"   (default) moves the mouse like you would: the game's own input code turns the drone, so its client sim, the
---             camera and what it sends the server all agree. Closed loop on the angle error, so the exact sensitivity does
---             not matter (Gain only sets how hard it pulls).
---   "Inject"  rewrites InputRotation every frame and the rotation in FPV.Input. Use it if Mouse does nothing (e.g. a drone
---             type that is not mouse-steered). UNVERIFIED which of the two the drone sim reads.
--- Throttle stays yours. Nothing here is tested in game yet.
+-- Drone autopilot (Operators): while you fly a drone it locks an enemy player and flies the drone into them.
+-- Built from the decompiled client flight script (PlayerScripts.DroneInput, flight_probe 2026-11-28):
+--   * your drone = FPV.DroneSession.GetDrone(LocalPlayer) (player.ActiveDrone in workspace.Drones, OwnerUserId = you);
+--     its body is drone.PrimaryPart, and the CLIENT simulates it: DroneInput applies forces every PreSimulation, aligns it
+--     with the "FlightOrientation" AlignOrientation and even writes AssemblyLinearVelocity itself (FlightEnvelope.CapSpeed)
+--   * steering state is a local upvalue; the InputRotation attribute is only a copy (writing it does nothing)
+--   * speed limit = FlightEnvelope.LimitKmh(cf, body) / FlightEnvelope.STUDS_TO_KMH  (km/h -> studs/s)
+--   * mouse movement goes through UserInputService.InputChanged -> applyLookDelta; W/S (or Z/X on some drones) is throttle
+-- Steering methods:
+--   "Direct" (default) every PreSimulation, points the drone body's velocity and nose at the intercept point, turning at
+--            most Turn rate, at the game's own speed limit for that drone (times Speed %). Written to the body itself
+--            (velocity, CFrame rotation, FlightOrientation target), so it does not matter whether our PreSimulation handler
+--            runs before or after the game's. Works for every drone type: it does not depend on how a type reads input.
+--   "Mouse"  moves the mouse like a player would (closed loop on the angle to the target). Only the mouse-aimed drones.
+-- Nothing here is tested in game yet.
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
@@ -21,11 +20,11 @@ local RS = game:GetService("ReplicatedStorage")
 local lp = Players.LocalPlayer
 
 local Pilot = {
-	Enabled = false, AutoAcquire = true, Method = "Mouse", AimAt = "Torso", Lead = true,
-	Cone = 70, Range = 2500, Gain = 5, MaxStep = 90, InvertPitch = false, TurnRate = 240, Highlight = true,
+	Enabled = false, AutoAcquire = true, Method = "Direct", AimAt = "Torso", Lead = true,
+	Cone = 70, Range = 2500, Gain = 5, MaxStep = 90, InvertPitch = false, TurnRate = 360, SpeedPct = 100, Highlight = true,
 	Target = nil, Info = "off",
 }
-Pilot.Methods = { "Mouse", "Inject" }
+Pilot.Methods = { "Direct", "Mouse" }
 Pilot.AimParts = { "Torso", "Feet", "Head" }
 
 local focused = true
@@ -34,62 +33,69 @@ conns[#conns + 1] = UIS.WindowFocused:Connect(function() focused = true end)
 conns[#conns + 1] = UIS.WindowFocusReleased:Connect(function() focused = false end)
 
 -- DRONE STATE ------------------------------------------------------------------------------------------------------------------
+local function fpvModule(name)
+	local f = RS:FindFirstChild("FPV")
+	local m = f and f:FindFirstChild(name)
+	if m and m:IsA("ModuleScript") then
+		local ok, r = pcall(require, m)
+		if ok and type(r) == "table" then return r end
+	end
+	return false
+end
+
 local DroneSession
 local function session()
-	if DroneSession == nil then
-		DroneSession = false
-		local f = RS:FindFirstChild("FPV")
-		local m = f and f:FindFirstChild("DroneSession")
-		if m and m:IsA("ModuleScript") then
-			local ok, r = pcall(require, m)
-			if ok and type(r) == "table" then DroneSession = r end
-		end
-	end
+	if DroneSession == nil then DroneSession = fpvModule("DroneSession") end
 	return DroneSession or nil
 end
 
-local cachedId, cachedDrone
 local function droneInstance()
 	local s = session()
 	if s and s.GetDrone then
-		for _, arg in ipairs({ false, lp }) do
-			local ok, r
-			if arg then ok, r = pcall(s.GetDrone, arg) else ok, r = pcall(s.GetDrone) end
-			if ok and typeof(r) == "Instance" and r.Parent then return r end
-		end
+		local ok, r = pcall(s.GetDrone, lp)
+		if ok and typeof(r) == "Instance" and r.Parent then return r end
 	end
-	local id = lp:GetAttribute("ActiveDroneId")
-	if not id then return nil end
-	if cachedId == id and cachedDrone and cachedDrone.Parent then return cachedDrone end
-	cachedId, cachedDrone = id, nil
-	for _, name in ipairs({ "Drones", "ReconDrones", "PlayerVehicles" }) do
-		local f = workspace:FindFirstChild(name)
-		local d = f and f:FindFirstChild(id, true)
-		if d then cachedDrone = d; return d end
-	end
+	local av = lp:FindFirstChild("ActiveDrone")
+	local d = av and av:IsA("ObjectValue") and av.Value
+	if d and d.Parent then return d end
 	return nil
 end
 
--- any of: an active drone id, a drone the game's session module hands back (quads may not switch the camera to Scriptable)
+local function droneBody()
+	local d = droneInstance()
+	if not d then return nil end
+	if d:IsA("Model") then return d.PrimaryPart or d:FindFirstChildWhichIsA("BasePart") end
+	return d:IsA("BasePart") and d or nil
+end
+
+local Envelope
+local function speedLimit(body)
+	if Envelope == nil then Envelope = fpvModule("FlightEnvelope") end
+	if Envelope and Envelope.LimitKmh and Envelope.STUDS_TO_KMH then
+		local ok, kmh = pcall(Envelope.LimitKmh, body.CFrame, body)
+		if ok and type(kmh) == "number" and kmh > 0 then return kmh / Envelope.STUDS_TO_KMH end
+	end
+	return 120 -- studs/s fallback when FlightEnvelope cannot be required
+end
+
 local function flying()
 	if lp:GetAttribute("ActiveDroneId") ~= nil then return true end
 	return droneInstance() ~= nil
 end
 
 local function dronePos()
-	local d = droneInstance()
-	if d then
-		if d:IsA("BasePart") then return d.Position, "drone" end
-		if d:IsA("Model") then
-			local ok, cf = pcall(d.GetPivot, d)
-			if ok then return cf.Position, "drone" end
-		end
-	end
-	return workspace.CurrentCamera.CFrame.Position, "camera"
+	local body = droneBody()
+	if body then return body.Position, "drone", body end
+	return workspace.CurrentCamera.CFrame.Position, "camera", nil
 end
 
--- where the game is currently steering (InputRotation), else the camera
-local function currentLook()
+-- where the drone is going: its velocity when moving, else its nose; without a body, the game's steering copy / camera
+local function currentLook(body)
+	if body then
+		local v = body.AssemblyLinearVelocity
+		if v.Magnitude > 15 then return v.Unit end
+		return body.CFrame.LookVector
+	end
 	local r = lp:GetAttribute("InputRotation")
 	if typeof(r) == "CFrame" then return r.LookVector end
 	return workspace.CurrentCamera.CFrame.LookVector
@@ -148,15 +154,15 @@ local function pick(pos, look, ignoreCone)
 	return best
 end
 
--- intercept point: where the target will be when the drone gets there
-local function intercept(pos, ch)
+-- intercept point: where the target will be when the drone gets there (closing speed at least 25 st/s)
+local function intercept(pos, ch, speed)
 	local p = aimPoint(ch)
 	if not p then return nil end
 	local dist = (p - pos).Magnitude
 	if not Pilot.Lead or dist < 25 then return p end
 	local hrp = ch:FindFirstChild("HumanoidRootPart")
 	local tv = hrp and hrp.AssemblyLinearVelocity or Vector3.zero
-	local t = math.clamp(dist / math.max(vel.Magnitude, 25), 0, 3)
+	local t = math.clamp(dist / math.max(speed, 25), 0, 3)
 	return p + tv * t
 end
 
@@ -184,36 +190,31 @@ local function steerMouse(look, dir)
 	if (dx ~= 0 or dy ~= 0) and canMoveMouse() then pcall(mousemoverel, dx, dy) end
 end
 
--- Inject: the rotation we want this frame, turned toward the target at TurnRate
-local injectCF -- read by the FPV.Input hook
-local function steerInject(look, dir, dt)
+-- Direct: turn the current heading toward dir by at most TurnRate * dt
+local function turnToward(look, dir, dt)
 	local ang = angleTo(look, dir)
 	local maxStep = Pilot.TurnRate * dt
-	local newLook = dir.Unit
-	if ang > maxStep and ang > 0.01 then
-		local axis = look:Cross(dir)
-		if axis.Magnitude > 1e-4 then newLook = CFrame.fromAxisAngle(axis.Unit, math.rad(maxStep)) * look end
+	if ang <= maxStep or ang < 0.01 then return dir.Unit end
+	local axis = look:Cross(dir)
+	if axis.Magnitude < 1e-4 then -- target straight behind: pick any perpendicular axis
+		axis = look:Cross(Vector3.yAxis)
+		if axis.Magnitude < 1e-4 then axis = Vector3.xAxis end
 	end
-	injectCF = CFrame.lookAt(Vector3.zero, newLook)
-	pcall(function() lp:SetAttribute("InputRotation", injectCF) end)
+	return (CFrame.fromAxisAngle(axis.Unit, math.rad(maxStep)) * look).Unit
 end
 
-local hooked = false
-local function hookInput()
-	if hooked or not (hookmetamethod and getnamecallmethod and newcclosure) then return end
-	local fpv = RS:FindFirstChild("FPV")
-	local remote = fpv and fpv:FindFirstChild("Input")
-	if not remote then return end
-	hooked = true
-	local old
-	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-		if injectCF and self == remote and getnamecallmethod() == "FireServer" and not checkcaller() then
-			local a = table.pack(...)
-			for i = 1, a.n do if typeof(a[i]) == "CFrame" then a[i] = injectCF; break end end
-			return old(self, table.unpack(a, 1, a.n))
-		end
-		return old(self, ...)
-	end))
+-- writes heading into the body: AlignOrientation target, CFrame rotation, zero spin, velocity at the drone's speed limit
+local function steerDirect(body, look, dir, dt)
+	local heading = turnToward(look, dir, dt)
+	local speed = speedLimit(body) * math.clamp(Pilot.SpeedPct, 10, 150) / 100
+	local up = math.abs(heading.Y) > 0.98 and body.CFrame.LookVector or Vector3.yAxis -- avoid a degenerate up vector
+	local rot = CFrame.lookAt(Vector3.zero, heading, up)
+	local fo = body:FindFirstChild("FlightOrientation")
+	if fo and fo:IsA("AlignOrientation") then fo.CFrame = rot end
+	body.CFrame = CFrame.new(body.Position) * rot
+	body.AssemblyAngularVelocity = Vector3.zero
+	body.AssemblyLinearVelocity = heading * speed
+	return speed
 end
 
 -- HIGHLIGHT ----------------------------------------------------------------------------------------------------------------------
@@ -236,17 +237,17 @@ local forcePick = false
 function Pilot.Relock() forcePick = true end
 function Pilot.Release() Pilot.Target = nil end
 
-local function step(dt)
-	injectCF = nil
+-- shared target logic; returns body, look, dir, src (dir nil when there is nothing to steer at)
+local function resolve(dt)
 	if not (Pilot.Enabled and flying()) then
 		Pilot.Target, lastPos, vel = nil, nil, Vector3.zero
 		showTarget(nil)
 		Pilot.Info = Pilot.Enabled and "waiting for a drone" or "off"
-		return
+		return nil
 	end
-	local pos, src = dronePos()
+	local pos, src, body = dronePos()
 	trackVelocity(pos, dt)
-	local look = currentLook()
+	local look = currentLook(body)
 
 	if Pilot.Target and not validEnemy(Pilot.Target) then Pilot.Target = nil end
 	if forcePick then forcePick = false; Pilot.Target = pick(pos, look, true) or Pilot.Target
@@ -254,29 +255,57 @@ local function step(dt)
 
 	local ch = Pilot.Target and validEnemy(Pilot.Target)
 	showTarget(ch)
-	if not ch then Pilot.Info = ("flying (%s pos), no target"):format(src); return end
-	local aim = intercept(pos, ch)
-	if not aim then return end
+	if not ch then Pilot.Info = ("flying (%s pos), no target"):format(src); return nil end
+	local closing = vel.Magnitude
+	if body and Pilot.Method == "Direct" then closing = math.max(closing, speedLimit(body) * Pilot.SpeedPct / 100) end
+	local aim = intercept(pos, ch, closing)
+	if not aim then return nil end
 	local dir = aim - pos
-	if dir.Magnitude < 0.5 then return end
-	if Pilot.Method == "Inject" then steerInject(look, dir, dt) else steerMouse(look, dir) end
-	Pilot.Info = ("-> %s  %d st  %.0f°  %d st/s  (%s pos, %s)"):format(Pilot.Target.DisplayName, dir.Magnitude, angleTo(look, dir), vel.Magnitude, src, Pilot.Method)
+	if dir.Magnitude < 0.5 then return nil end
+	return body, look, dir, src
 end
 
-local beat
+local function report(look, dir, src, speed)
+	Pilot.Info = ("-> %s  %d st  %.0f°  %d st/s  (%s pos, %s)"):format(
+		Pilot.Target.DisplayName, dir.Magnitude, angleTo(look, dir), speed or vel.Magnitude, src, Pilot.Method)
+end
+
+-- Mouse runs on Heartbeat (input feeds the next frame), Direct on PreSimulation (right before the physics step)
+local function stepMouse(dt)
+	if Pilot.Method ~= "Mouse" then return end
+	local _, look, dir, src = resolve(dt)
+	if not dir then return end
+	steerMouse(look, dir)
+	report(look, dir, src)
+end
+
+local function stepDirect(dt)
+	if Pilot.Method ~= "Direct" then return end
+	local body, look, dir, src = resolve(dt)
+	if not dir then return end
+	if not body then Pilot.Info = "Direct: no drone body found (try Mouse)"; return end
+	local speed = steerDirect(body, look, dir, dt)
+	report(look, dir, src, speed)
+end
+
+local function guarded(fn)
+	return function(dt)
+		local ok, err = pcall(fn, dt)
+		if not ok and Pilot.Info ~= "error" then Pilot.Info = "error"; warn("[autopilot] " .. tostring(err)) end
+	end
+end
+
+local beat, presim
 function Pilot.Start()
 	if beat then return end
-	pcall(hookInput)
-	beat = RunService.Heartbeat:Connect(function(dt)
-		local ok, err = pcall(step, dt)
-		if not ok and Pilot.Info ~= "error" then Pilot.Info = "error"; warn("[autopilot] " .. tostring(err)) end
-	end)
+	beat = RunService.Heartbeat:Connect(guarded(stepMouse))
+	presim = RunService.PreSimulation:Connect(guarded(stepDirect))
 end
 
 function Pilot.Destroy()
 	Pilot.Enabled = false
-	injectCF = nil
 	if beat then beat:Disconnect(); beat = nil end
+	if presim then presim:Disconnect(); presim = nil end
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	if hl then pcall(function() hl:Destroy() end); hl = nil end
 end

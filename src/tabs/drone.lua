@@ -10,7 +10,7 @@ return function(ctx)
 		Pilot.Enabled = on
 		if on then win:Notify("Autopilot on: launch a drone, it locks the enemy closest to where you fly and steers into them", 4, "success") end
 	end })
-	m:Label({ Name = "What it does", Value = "steers your drone into an enemy player; throttle stays yours" })
+	m:Label({ Name = "What it does", Value = "flies your drone into an enemy player (Direct sets its speed too)" })
 	m:Toggle({ Name = "Lock targets by itself", Default = Pilot.AutoAcquire, Callback = function(v) Pilot.AutoAcquire = v end })
 	local relockKey = m:Keybind({ Name = "Lock nearest / switch target", Default = Enum.KeyCode.T })
 	local releaseKey = m:Keybind({ Name = "Release target", Default = Enum.KeyCode.G })
@@ -21,11 +21,12 @@ return function(ctx)
 	m:Toggle({ Name = "Highlight the target", Default = Pilot.Highlight, Callback = function(v) Pilot.Highlight = v end })
 
 	t:Section("Steering")
-	t:Choice({ Name = "Method (Inject if Mouse does nothing)", Options = Pilot.Methods, Default = Pilot.Method, Callback = function(v) Pilot.Method = v end })
+	t:Choice({ Name = "Method (Direct flies the drone itself)", Options = Pilot.Methods, Default = Pilot.Method, Callback = function(v) Pilot.Method = v end })
+	t:Slider({ Name = "Direct turn rate", Min = 30, Max = 1080, Step = 10, Default = Pilot.TurnRate, Suffix = " °/s", Callback = function(v) Pilot.TurnRate = v end })
+	t:Slider({ Name = "Direct speed (of the drone's limit)", Min = 10, Max = 150, Step = 5, Default = Pilot.SpeedPct, Suffix = " %", Callback = function(v) Pilot.SpeedPct = v end })
 	t:Slider({ Name = "Mouse gain (lower if it wobbles)", Min = 0.5, Max = 20, Step = 0.5, Default = Pilot.Gain, Suffix = " px/°", Callback = function(v) Pilot.Gain = v end })
 	t:Slider({ Name = "Max mouse step", Min = 10, Max = 300, Step = 10, Default = Pilot.MaxStep, Suffix = " px", Callback = function(v) Pilot.MaxStep = v end })
-	t:Toggle({ Name = "Invert pitch (if it dives when it should climb)", Default = Pilot.InvertPitch, Callback = function(v) Pilot.InvertPitch = v end })
-	t:Slider({ Name = "Inject turn rate", Min = 30, Max = 720, Step = 10, Default = Pilot.TurnRate, Suffix = " °/s", Callback = function(v) Pilot.TurnRate = v end })
+	t:Toggle({ Name = "Invert pitch (Mouse, if it dives when it should climb)", Default = Pilot.InvertPitch, Callback = function(v) Pilot.InvertPitch = v end })
 	local lInfo = t:Label({ Name = "Status", Value = Pilot.Info })
 
 	Pilot.MenuOpen = function() return win.visible end -- never move the mouse while the menu is open

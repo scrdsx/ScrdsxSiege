@@ -23,6 +23,16 @@ end
 Loading.run(TITLE, SUBTITLE)
 local win = UI.new({ Title = TITLE, Subtitle = SUBTITLE })
 
+table.insert(win.conns, UIS.InputBegan:Connect(function(i, gp)
+	if i.KeyCode == Enum.KeyCode.RightShift then
+		win:Toggle()
+	elseif i.KeyCode == Enum.KeyCode.Slash and win.visible and not gp then
+		win.searchBox:CaptureFocus()
+		task.defer(function() win.searchBox.Text = "" end)
+	end
+	if Sfx.Keys and i.UserInputType == Enum.UserInputType.Keyboard then Sfx.Key(i.KeyCode == Enum.KeyCode.Space) end
+end))
+
 local alive = true
 local ctx = {
 	win = win, UI = UI, safe = safe, startErrors = startErrors,
@@ -49,19 +59,10 @@ end
 ctx.unload = unload
 env.__SSiege = unload
 
-local settings = __import("tabs/settings")(ctx)
-configs.loadStart()
-settings.afterLoad()
-
-table.insert(win.conns, UIS.InputBegan:Connect(function(i, gp)
-	if i.KeyCode == Enum.KeyCode.RightShift then
-		win:Toggle()
-	elseif i.KeyCode == Enum.KeyCode.Slash and win.visible and not gp then
-		win.searchBox:CaptureFocus()
-		task.defer(function() win.searchBox.Text = "" end)
-	end
-	if Sfx.Keys and i.UserInputType == Enum.UserInputType.Keyboard then Sfx.Key(i.KeyCode == Enum.KeyCode.Space) end
-end))
+local settings
+safe("tab settings", function() settings = __import("tabs/settings")(ctx) end)
+safe("configs", configs.loadStart)
+if settings and settings.afterLoad then safe("settings", settings.afterLoad) end
 
 win:Notify(TITLE .. " loaded  v" .. tostring(env.SSiegeVersion or "?"))
 if #startErrors > 0 then win:Notify(#startErrors .. " part(s) failed to start (Settings > Copy diagnostics)", 6, "warn") end

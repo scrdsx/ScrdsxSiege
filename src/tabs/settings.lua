@@ -2,8 +2,7 @@
 local UI = __import("ui/init")
 local Sfx = __import("core/sfx")
 local ESP = __import("visuals/esp")
-local Aim = __import("combat/aim")
-local Sahur = __import("visuals/sahur")
+local Pilot = __import("drone/autopilot")
 
 return function(ctx)
 	local win = ctx.win
@@ -94,7 +93,7 @@ return function(ctx)
 		end
 		add("functions: " .. table.concat(caps, " "))
 		add(("place=%s players=%d"):format(tostring(game.PlaceId), #game:GetService("Players"):GetPlayers()))
-		add("status: aim=" .. tostring(Aim.Info) .. " | esp=" .. tostring(ESP.Info) .. " | sahur=" .. tostring(Sahur.Info))
+		add("status: autopilot=" .. tostring(Pilot.Info) .. " | missiles=" .. tostring(Pilot.MissileInfo()) .. " | esp=" .. tostring(ESP.Info))
 		add("start errors: " .. (#ctx.startErrors == 0 and "none" or table.concat(ctx.startErrors, " ; ")))
 		local txt = table.concat(L, string.char(10))
 		pcall(function() setclipboard(txt) end)

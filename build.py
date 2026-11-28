@@ -11,6 +11,11 @@ names = sorted(p.relative_to(src).with_suffix("").as_posix() for p in src.rglob(
 names.remove("main")
 names.append("main")
 
+# 0) every __import("x") must name a real module (a missing one kills the whole script at load)
+missing = sorted({f"{p.relative_to(src).as_posix()} -> {m}" for p in src.rglob("*.lua")
+                  for m in re.findall(r'__import\("([^"]+)"\)', p.read_text(encoding="utf8")) if m not in names})
+assert not missing, "missing __import targets:\n  " + "\n  ".join(missing)
+
 # 1) loader module list
 loader = root / "loader.lua"
 text = loader.read_text(encoding="utf8")

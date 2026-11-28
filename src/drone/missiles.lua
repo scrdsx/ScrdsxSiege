@@ -2,9 +2,7 @@
 -- What the drone dump (drone_report, 2026-11-28) showed:
 --   ReplicatedStorage.MissileVisuals.Stream       ("Start", {id=, kind="S300", pose=CFrame, owner=, born=, ...}) / ("Finish", id)
 --   ReplicatedStorage.MissileVisuals.StreamFast   ({ {id, CFrame, power, serverTime}, ... })  ~25 Hz, one entry per missile
---   workspace.Su27Missiles                        folder (empty in the dump); read as a fallback for jet missiles
--- UNVERIFIED: whether the Su-27's R-27ER / R-73 come through MissileVisuals too. Su27System.Remote event names other than
--- BombStart/BombEnd are counted in Missiles.Unknown so the next run tells us.
+-- Su-27 R-27ER / R-73 do NOT use MissileVisuals: they come through Su27System.Remote (see hook below).
 local RS = game:GetService("ReplicatedStorage")
 
 local Missiles = { List = {}, Unknown = {} } -- List[id] = { pos, vel, kind, seen }
@@ -61,42 +59,65 @@ local function hook()
 			end
 		end)
 	end
+	-- Su-27 missiles (missile_probe 2026-11-28 + decompiled Su27System.MissileFX):
+	--   Remote("MissileStart", id, "RADAR"|"IR", launchCF, launchVel, targetModel, jetRoot) / ("MissileEnd", id, pos, hit)
+	--   no position stream: every client simulates the flight in MissileFX (state via MissileFX.Get(id): pos, dir, vel, speed)
+	--   guidance = lead pursuit on targetModel (pivot + PrimaryPart velocity * clamp(dist/speed, 0, 3)), turn-rate limited
 	local su = RS:FindFirstChild("Su27System")
 	local remote = su and su:FindFirstChild("Remote")
 	if remote then
-		conns[#conns + 1] = remote.OnClientEvent:Connect(function(name)
-			if type(name) == "string" and name ~= "BombStart" and name ~= "BombEnd" then
+		local fxMod = su:FindFirstChild("MissileFX")
+		local okFx, fx = pcall(require, fxMod)
+		Missiles.Fx = okFx and type(fx) == "table" and fx or nil
+		local specs = {}
+		local okCfg, cfg = pcall(require, su:FindFirstChild("Config"))
+		if okCfg and type(cfg) == "table" and type(cfg.Missiles) == "table" then
+			for _, s in pairs(cfg.Missiles) do if type(s) == "table" and s.Key then specs[s.Key] = s end end
+		end
+		conns[#conns + 1] = remote.OnClientEvent:Connect(function(name, id, kind, cf, v, target)
+			if name == "MissileStart" and typeof(cf) == "CFrame" and typeof(v) == "Vector3" then
+				local s = specs[kind] or {}
+				Missiles.List[id] = {
+					pos = cf.Position, vel = v, t = os.clock(), seen = os.clock(), born = os.clock(), su27 = true,
+					kind = kind == "RADAR" and "R-27ER" or kind == "IR" and "R-73" or tostring(kind),
+					target = typeof(target) == "Instance" and target or nil,
+					turn = tonumber(s.Turn), maxSpeed = tonumber(s.Speed), fuse = tonumber(s.Fuse),
+				}
+			elseif name == "MissileEnd" then
+				Missiles.List[id] = nil
+			elseif type(name) == "string" and name ~= "BombStart" and name ~= "BombEnd" and name ~= "Tracer" then
 				Missiles.Unknown[name] = (Missiles.Unknown[name] or 0) + 1
 			end
 		end)
 	end
 end
 
--- jet missiles as instances, if the game puts them there
-local function scanFolder()
-	local f = workspace:FindFirstChild("Su27Missiles")
-	if not f then return end
-	for _, c in ipairs(f:GetChildren()) do
-		local p = c:IsA("BasePart") and c or (c:IsA("Model") and (c.PrimaryPart or c:FindFirstChildWhichIsA("BasePart")))
-		if p then
-			local m = track(c, p.Position, os.clock())
-			if m then
-				m.kind = "SU27"
-				if p.AssemblyLinearVelocity.Magnitude > 1 then m.vel = p.AssemblyLinearVelocity end
-				m.look = p.CFrame.LookVector
-			end
-		end
+-- Su-27 missiles: read the game's own client sim each frame; if it is not there, coast on the last velocity
+local function refreshSu27(m, id, now)
+	local st = Missiles.Fx and Missiles.Fx.Get and select(2, pcall(Missiles.Fx.Get, id))
+	if type(st) == "table" and typeof(st.pos) == "Vector3" then
+		m.pos = st.pos
+		if typeof(st.vel) == "Vector3" then m.vel = st.vel end
+	else
+		m.pos = m.pos + m.vel * (now - m.t)
 	end
+	m.t, m.seen = now, now
 end
 
 -- the most urgent missile coming at pos (moving at myVel): returns m, timeToClosest, missDistance
--- threat = closing, nose within 35° of us (homing), and closest approach within `horizon` seconds
-function Missiles.Threat(pos, myVel, horizon)
-	scanFolder()
+-- threat = closing, homing on us, and closest approach within `horizon` seconds. A Su-27 missile counts only when its target
+-- is myDrone (we know who it is chasing); the rest are judged by where their nose points.
+function Missiles.Threat(pos, myVel, horizon, myDrone)
 	local now = os.clock()
 	local best, bestT, bestMiss
 	for id, m in pairs(Missiles.List) do
-		if now - m.seen > 1.5 then
+		if m.su27 then
+			refreshSu27(m, id, now)
+			if now - m.born > 15 then Missiles.List[id] = nil end -- MissileEnd missed (Life is 7-11 s)
+		end
+		if m.su27 and m.target ~= myDrone then
+			-- chasing someone else: ignore (still listed in the count)
+		elseif now - m.seen > 1.5 then
 			Missiles.List[id] = nil -- stopped streaming: gone
 		elseif m.vel.Magnitude > 30 then
 			local rel = pos - m.pos
@@ -108,7 +129,7 @@ function Missiles.Threat(pos, myVel, horizon)
 				local nose = m.vel.Unit:Dot(rel.Unit)
 				-- once flagged, keep it while it is still roughly coming our way: a missile leading a beaming drone points at
 				-- the intercept point, well off our position, and dropping it mid-dodge would fly us straight back into it
-				local homing = nose > 0.82 or miss < 40 or (m.flagged and nose > 0.3)
+				local homing = m.su27 or nose > 0.82 or miss < 40 or (m.flagged and nose > 0.3)
 				if t <= horizon and homing and (not bestT or t < bestT) then
 					best, bestT, bestMiss = m, t, miss
 				end

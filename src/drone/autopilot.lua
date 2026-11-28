@@ -244,7 +244,15 @@ local function dodgeHeading(body, m, t)
 		m.side = perpTo(v.Magnitude > 5 and v or los:Cross(Vector3.yAxis), los)
 	end
 	local phase = "beam"
-	if t <= Pilot.BreakTime then
+	-- known turn rate (Su-27 missiles): reversing makes its lead point jump by ~2 * our cross speed / its speed (radians);
+	-- break when it can no longer turn that far in the time left, with a margin. Unknown missiles use the slider.
+	local breakAt = Pilot.BreakTime
+	if m.turn and m.turn > 0 then
+		local cross = math.max(body.AssemblyLinearVelocity.Magnitude, speedLimit(body))
+		local need = 2 * cross / math.max(m.vel.Magnitude, m.maxSpeed or 1500, 1)
+		breakAt = math.clamp(0.8 * need / m.turn, 0.12, Pilot.BreakTime)
+	end
+	if t <= breakAt then
 		if not m.broke then m.broke = true; m.side = -m.side end
 		phase = "BREAK"
 	end
@@ -333,7 +341,7 @@ local function stepPre(dt)
 	if Pilot.Dodge and (Pilot.Enabled or Pilot.DodgeAlways) and flying() then
 		local body = droneBody()
 		if body then
-			local m, t, miss = Missiles.Threat(body.Position, body.AssemblyLinearVelocity, Pilot.DodgeHorizon)
+			local m, t, miss = Missiles.Threat(body.Position, body.AssemblyLinearVelocity, Pilot.DodgeHorizon, droneInstance())
 			if m then
 				Pilot.Dodging = true
 				local heading, phase = dodgeHeading(body, m, t)

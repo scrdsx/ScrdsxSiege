@@ -30,8 +30,10 @@ return function(ctx)
 	local lInfo = t:Label({ Name = "Status", Value = Pilot.Info })
 
 	t:Section("Missile dodge")
-	t:Toggle({ Name = "Dodge missiles (autopilot on or off)", Default = Pilot.Dodge, Callback = function(v) Pilot.Dodge = v end })
-	t:Slider({ Name = "React this early", Min = 0.5, Max = 6, Step = 0.25, Default = Pilot.DodgeHorizon, Suffix = " s", Callback = function(v) Pilot.DodgeHorizon = v end })
+	t:Toggle({ Name = "Dodge missiles (with the autopilot)", Default = Pilot.Dodge, Callback = function(v) Pilot.Dodge = v end })
+	t:Toggle({ Name = "Also dodge when the autopilot is off", Default = Pilot.DodgeAlways, Callback = function(v) Pilot.DodgeAlways = v end })
+	t:Slider({ Name = "Start beaming (cross its path) at", Min = 1, Max = 8, Step = 0.25, Default = Pilot.DodgeHorizon, Suffix = " s", Callback = function(v) Pilot.DodgeHorizon = v end })
+	t:Slider({ Name = "Hard reverse at", Min = 0.2, Max = 2, Step = 0.05, Default = Pilot.BreakTime, Suffix = " s", Callback = function(v) Pilot.BreakTime = v end })
 	t:Toggle({ Name = "Dive while dodging (if there is room)", Default = Pilot.DodgeDive, Callback = function(v) Pilot.DodgeDive = v end })
 	local lMissiles = t:Label({ Name = "Missiles", Value = Pilot.MissileInfo() })
 

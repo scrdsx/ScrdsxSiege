@@ -22,8 +22,10 @@ local lp = Players.LocalPlayer
 local Pilot = {
 	Enabled = false, AutoAcquire = true, Method = "Direct", AimAt = "Torso", Lead = true,
 	Cone = 70, Range = 2500, Gain = 5, MaxStep = 90, InvertPitch = false, TurnRate = 360, SpeedPct = 100, Highlight = true,
-	-- missile dodge: works whenever you fly, autopilot on or off (it takes the drone for the dodge, then hands it back)
-	Dodge = true, DodgeHorizon = 2.5, DodgeDive = true,
+	-- missile dodge: runs with the autopilot (DodgeAlways: also while you fly by hand); takes the drone for the dodge only
+	-- Beam (fly across the missile's path) from DodgeHorizon out, then reverse hard at BreakTime: a homing missile that has
+	-- been leading us one way cannot turn back fast enough. Breaking early (the old way) just let it re-aim.
+	Dodge = true, DodgeAlways = false, DodgeHorizon = 3, BreakTime = 0.6, DodgeDive = true,
 	Target = nil, Info = "off", Dodging = false,
 }
 local Missiles = __import("drone/missiles")
@@ -224,21 +226,35 @@ end
 -- across its path, which is what makes a homing missile overshoot), diving if there is room under us
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
-local function dodgeHeading(body, m)
+local function perpTo(v, los)
+	local s = v - los * v:Dot(los)
+	if s.Magnitude < 1e-3 then
+		s = los:Cross(Vector3.yAxis)
+		if s.Magnitude < 1e-3 then s = Vector3.xAxis end
+	end
+	return s.Unit
+end
+
+-- returns heading, phase. The side is chosen once per missile (the way we already slide) and flipped once at BreakTime.
+local function dodgeHeading(body, m, t)
 	local pos = body.Position
 	local los = (pos - m.pos).Unit
-	local v = body.AssemblyLinearVelocity
-	local side = v - los * v:Dot(los)
-	if side.Magnitude < 5 then
-		side = los:Cross(Vector3.yAxis)
-		if side.Magnitude < 1e-3 then side = Vector3.xAxis end
+	if not m.side then
+		local v = body.AssemblyLinearVelocity
+		m.side = perpTo(v.Magnitude > 5 and v or los:Cross(Vector3.yAxis), los)
 	end
-	side = side.Unit
-	if Pilot.DodgeDive then
+	local phase = "beam"
+	if t <= Pilot.BreakTime then
+		if not m.broke then m.broke = true; m.side = -m.side end
+		phase = "BREAK"
+	end
+	local side = perpTo(m.side, los)
+	m.side = side
+	if Pilot.DodgeDive and phase == "beam" then
 		rayParams.FilterDescendantsInstances = { body.Parent or body }
 		if not workspace:Raycast(pos, Vector3.new(0, -60, 0), rayParams) then side = (side - Vector3.yAxis * 0.35).Unit end
 	end
-	return side
+	return side, phase
 end
 
 -- HIGHLIGHT ----------------------------------------------------------------------------------------------------------------------
@@ -314,14 +330,17 @@ end
 
 -- PreSimulation: a missile threat wins over everything, else normal Direct steering
 local function stepPre(dt)
-	if Pilot.Dodge and flying() then
+	if Pilot.Dodge and (Pilot.Enabled or Pilot.DodgeAlways) and flying() then
 		local body = droneBody()
 		if body then
 			local m, t, miss = Missiles.Threat(body.Position, body.AssemblyLinearVelocity, Pilot.DodgeHorizon)
 			if m then
 				Pilot.Dodging = true
-				steerDirect(body, currentLook(body), dodgeHeading(body, m), dt, 2, 100)
-				Pilot.Info = ("DODGING %s  %.1f s out  miss %d st"):format(m.kind, t, miss)
+				local heading, phase = dodgeHeading(body, m, t)
+				-- the break is a snap (velocity is ours to write), the beam a fast turn; both at least the drone's full speed
+				if phase == "BREAK" then steerDirect(body, currentLook(body), heading, dt, 8, 130)
+				else steerDirect(body, currentLook(body), heading, dt, 2, 100) end
+				Pilot.Info = ("DODGING %s (%s)  %.1f s out  miss %d st"):format(m.kind, phase, t, miss)
 				return
 			end
 		end

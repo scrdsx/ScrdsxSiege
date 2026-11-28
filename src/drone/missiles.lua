@@ -106,12 +106,16 @@ function Missiles.Threat(pos, myVel, horizon)
 				local t = rel:Dot(vr) / vr2
 				local miss = (rel - vr * t).Magnitude
 				local nose = m.vel.Unit:Dot(rel.Unit)
-				if t <= horizon and (nose > 0.82 or miss < 40) and (not bestT or t < bestT) then
+				-- once flagged, keep it while it is still roughly coming our way: a missile leading a beaming drone points at
+				-- the intercept point, well off our position, and dropping it mid-dodge would fly us straight back into it
+				local homing = nose > 0.82 or miss < 40 or (m.flagged and nose > 0.3)
+				if t <= horizon and homing and (not bestT or t < bestT) then
 					best, bestT, bestMiss = m, t, miss
 				end
 			end
 		end
 	end
+	if best then best.flagged = true end
 	return best, bestT, bestMiss
 end
 

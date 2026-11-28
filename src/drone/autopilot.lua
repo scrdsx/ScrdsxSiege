@@ -70,8 +70,10 @@ local function droneInstance()
 	return nil
 end
 
+-- any of: an active drone id, a drone the game's session module hands back (quads may not switch the camera to Scriptable)
 local function flying()
-	return lp:GetAttribute("ActiveDroneId") ~= nil and workspace.CurrentCamera and workspace.CurrentCamera.CameraType == Enum.CameraType.Scriptable
+	if lp:GetAttribute("ActiveDroneId") ~= nil then return true end
+	return droneInstance() ~= nil
 end
 
 local function dronePos()

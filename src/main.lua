@@ -40,12 +40,12 @@ local ctx = {
 	cycle = function(parent, title, list, get, set) return parent:Choice({ Name = title, Options = list, Default = get(), Callback = set }) end,
 }
 
-for _, name in ipairs({ "drone", "visuals" }) do
+for _, name in ipairs({ "drone", "heli", "visuals" }) do
 	safe("tab " .. name, function() __import("tabs/" .. name)(ctx) end)
 end
 local configs = __import("tabs/configs")(ctx)
 
-local FEATURES = { "drone/autopilot", "visuals/esp" }
+local FEATURES = { "drone/autopilot", "heli/ka52", "visuals/esp" }
 local function unload()
 	pcall(configs.save, true)
 	alive = false

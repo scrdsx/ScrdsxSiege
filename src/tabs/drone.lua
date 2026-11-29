@@ -20,6 +20,12 @@ return function(ctx)
 	m:Slider({ Name = "Max range", Min = 200, Max = 8000, Step = 100, Default = Pilot.Range, Suffix = " st", Callback = function(v) Pilot.Range = v end })
 	m:Toggle({ Name = "Highlight the target", Default = Pilot.Highlight, Callback = function(v) Pilot.Highlight = v end })
 
+	t:Section("Target player")
+	local picker = t:PlayerList({ Name = "Go for this player only", Tag = Pilot.TagFor, Callback = function(plr)
+		Pilot.Forced = plr
+		win:Notify(plr and ("Drone autopilot: only " .. plr.DisplayName .. " (@" .. plr.Name .. ")") or "Drone autopilot: back to auto targets", 3)
+	end })
+
 	t:Section("Steering")
 	t:Choice({ Name = "Method (Direct flies the drone itself)", Options = Pilot.Methods, Default = Pilot.Method, Callback = function(v) Pilot.Method = v end })
 	t:Slider({ Name = "Direct turn rate", Min = 30, Max = 1080, Step = 10, Default = Pilot.TurnRate, Suffix = " °/s", Callback = function(v) Pilot.TurnRate = v end })
@@ -50,6 +56,13 @@ return function(ctx)
 			task.wait(0.3)
 			pcall(function() lInfo:Set(Pilot.Info) end)
 			pcall(function() lMissiles:Set(Pilot.MissileInfo()) end)
+		end
+	end)
+	task.spawn(function()
+		while ctx.alive() do
+			task.wait(1)
+			pcall(function() picker:Refresh() end)
+			if Pilot.Forced == nil and picker:Get() ~= nil then pcall(function() picker:Set(nil, true) end) end
 		end
 	end)
 end

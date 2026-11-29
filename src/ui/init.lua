@@ -6,9 +6,11 @@
 --   ui/controls.lua     Section, Label, Button, TextBox, Choice, Toggle, Slider, Keybind
 --   ui/module.lua       module cards
 --   ui/colorpicker.lua  colour picker
+--   ui/playerlist.lua   player picker (avatars, search, Auto row)
 local UI = __import("ui/window")
 local M = __import("ui/controls")
 __import("ui/module")(M)
 __import("ui/colorpicker")(M)
+__import("ui/playerlist")(M)
 UI.TabMethods = M
 return UI

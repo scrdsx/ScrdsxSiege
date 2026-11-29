@@ -27,6 +27,9 @@ local Pilot = {
 	-- been leading us one way cannot turn back fast enough. Breaking early (the old way) just let it re-aim.
 	Dodge = true, DodgeAlways = false, DodgeHorizon = 3, BreakTime = 0.6, DodgeDive = true,
 	Target = nil, Info = "off", Dodging = false,
+	-- Forced: a player picked in the menu list. The autopilot goes only for them, at any range and outside the cone;
+	-- while they are dead / on your team / gone it waits instead of switching to someone else.
+	Forced = nil,
 }
 local Missiles = __import("drone/missiles")
 Pilot.Methods = { "Direct", "Mouse" }
@@ -285,6 +288,15 @@ local forcePick = false
 function Pilot.Relock() forcePick = true end
 function Pilot.Release() Pilot.Target = nil end
 
+-- for the player list: what a player is to us right now (label, colour)
+function Pilot.TagFor(plr)
+	if lp.Team and plr.Team == lp.Team then return "TEAM", Color3.fromRGB(120, 170, 255) end
+	local ch = plr.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not (hum and hum.Health > 0) then return "DEAD", Color3.fromRGB(130, 120, 110) end
+	return "ENEMY", Color3.fromRGB(255, 110, 95)
+end
+
 -- shared target logic; returns body, look, dir, src (dir nil when there is nothing to steer at)
 local function resolve(dt)
 	if not (Pilot.Enabled and flying()) then
@@ -297,13 +309,28 @@ local function resolve(dt)
 	trackVelocity(pos, dt)
 	local look = currentLook(body)
 
-	if Pilot.Target and not validEnemy(Pilot.Target) then Pilot.Target = nil end
-	if forcePick then forcePick = false; Pilot.Target = pick(pos, look, true) or Pilot.Target
-	elseif not Pilot.Target and Pilot.AutoAcquire then Pilot.Target = pick(pos, look, false) end
+	local forced = Pilot.Forced
+	if forced and not forced.Parent then forced = nil; Pilot.Forced = nil end
+	if forced then
+		forcePick = false
+		Pilot.Target = validEnemy(forced) and forced or nil
+	else
+		if Pilot.Target and not validEnemy(Pilot.Target) then Pilot.Target = nil end
+		if forcePick then forcePick = false; Pilot.Target = pick(pos, look, true) or Pilot.Target
+		elseif not Pilot.Target and Pilot.AutoAcquire then Pilot.Target = pick(pos, look, false) end
+	end
 
 	local ch = Pilot.Target and validEnemy(Pilot.Target)
 	showTarget(ch)
-	if not ch then Pilot.Info = ("flying (%s pos), no target"):format(src); return nil end
+	if not ch then
+		if forced then
+			local why = (lp.Team and forced.Team == lp.Team) and "is on your team" or "is dead / respawning"
+			Pilot.Info = ("waiting: %s %s"):format(forced.DisplayName, why)
+		else
+			Pilot.Info = ("flying (%s pos), no target"):format(src)
+		end
+		return nil
+	end
 	local closing = vel.Magnitude
 	if body and Pilot.Method == "Direct" then closing = math.max(closing, speedLimit(body) * Pilot.SpeedPct / 100) end
 	local aim = intercept(pos, ch, closing)
@@ -314,8 +341,8 @@ local function resolve(dt)
 end
 
 local function report(look, dir, src, speed)
-	Pilot.Info = ("-> %s  %d st  %.0f°  %d st/s  (%s pos, %s)"):format(
-		Pilot.Target.DisplayName, dir.Magnitude, angleTo(look, dir), speed or vel.Magnitude, src, Pilot.Method)
+	Pilot.Info = ("-> %s%s  %d st  %.0f°  %d st/s  (%s pos, %s)"):format(
+		Pilot.Target.DisplayName, Pilot.Forced and " [picked]" or "", dir.Magnitude, angleTo(look, dir), speed or vel.Magnitude, src, Pilot.Method)
 end
 
 -- Mouse runs on Heartbeat (input feeds the next frame), Direct on PreSimulation (right before the physics step)

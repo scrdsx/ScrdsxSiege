@@ -14,6 +14,7 @@ return function(ctx)
 		end
 	end })
 	m:Label({ Name = "What it does", Value = "aims the 2A42 / Vikhr at your target and can fire + fly for you" })
+	m:Label({ Name = "Pick a player", Value = "Target player list on this tab" })
 	m:Toggle({ Name = "Lock targets by itself", Default = Heli.AutoAcquire, Callback = function(v) Heli.AutoAcquire = v end })
 	m:Choice({ Name = "Targets", Options = Heli.TargetModes, Default = Heli.Targets, Callback = function(v) Heli.Targets = v end })
 	m:Choice({ Name = "Hit (players)", Options = Heli.AimParts, Default = Heli.AimAt, Callback = function(v) Heli.AimAt = v end })
@@ -32,14 +33,23 @@ return function(ctx)
 	t:Toggle({ Name = "Igla at aircraft by itself", Default = Heli.AutoIgla, Callback = function(v) Heli.AutoIgla = v end })
 	t:Toggle({ Name = "Vikhr at players by itself", Default = Heli.AutoAtgm, Callback = function(v) Heli.AutoAtgm = v end })
 
+	t:Section("Target player")
+	local picker = t:PlayerList({ Name = "Go for this player only", Tag = Heli.TagFor, Callback = function(plr)
+		Heli.Forced = plr
+		win:Notify(plr and ("Ka-52: only " .. plr.DisplayName .. " (@" .. plr.Name .. "), on foot or in whatever they fly") or "Ka-52: back to auto targets", 3)
+	end })
+
 	t:Section("Autopilot (hunts + flies)")
-	local apToggle = t:Toggle({ Name = "Autopilot (moves your mouse + holds W/S)", Default = Heli.Autopilot, Callback = function(v)
+	local apToggle = t:Toggle({ Name = "Autopilot (flies the heli: heading, speed, height)", Default = Heli.Autopilot, Callback = function(v)
 		Heli.Autopilot = v
 	end })
 	local apKey = t:Keybind({ Name = "Autopilot on / off", Default = Enum.KeyCode.P })
 	t:Slider({ Name = "Park this far from the target", Min = 150, Max = 3000, Step = 50, Default = Heli.Standoff, Suffix = " st", Callback = function(v) Heli.Standoff = v end })
 	t:Slider({ Name = "Cruise height above ground", Min = 15, Max = 300, Step = 5, Default = Heli.CruiseAgl, Suffix = " m", Callback = function(v) Heli.CruiseAgl = v end })
 	t:Slider({ Name = "Max speed", Min = 60, Max = 300, Step = 10, Default = Heli.MaxKmh, Suffix = " km/h", Callback = function(v) Heli.MaxKmh = v end })
+	t:Slider({ Name = "Max climb rate", Min = 3, Max = 25, Step = 1, Default = Heli.Climb, Suffix = " m/s", Callback = function(v) Heli.Climb = v end })
+	t:Slider({ Name = "Max sink rate", Min = 2, Max = 15, Step = 1, Default = Heli.Sink, Suffix = " m/s", Callback = function(v) Heli.Sink = v end })
+	local lLink = t:Label({ Name = "Control", Value = Heli.LinkInfo() })
 	local lInfo = t:Label({ Name = "Status", Value = Heli.Info })
 	Heli.MenuOpen = function() return win.visible end -- never move the mouse while the menu is open
 
@@ -56,6 +66,14 @@ return function(ctx)
 		while ctx.alive() do
 			task.wait(0.3)
 			pcall(function() lInfo:Set(Heli.Info) end)
+			pcall(function() lLink:Set(Heli.LinkInfo()) end)
+		end
+	end)
+	task.spawn(function()
+		while ctx.alive() do
+			task.wait(1)
+			pcall(function() picker:Refresh() end)
+			if Heli.Forced == nil and picker:Get() ~= nil then pcall(function() picker:Set(nil, true) end) end
 		end
 	end)
 end

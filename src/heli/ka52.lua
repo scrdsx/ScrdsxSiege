@@ -297,7 +297,27 @@ local function findLink()
 			if not guide or (okS and st ~= nil) then guide = f end
 		end
 	end
-	for _, f in ipairs(fromKa.simulate or {}) do if simOk(f) then Link.keys, Link.keep = debug.getupvalue(f, 1), debug.getupvalue(f, 2) end end
+	for _, f in ipairs(fromKa.simulate or {}) do
+		if simOk(f) then Link.keys, Link.keep = debug.getupvalue(f, 1), debug.getupvalue(f, 2) end
+		local ups, n = {}, 0
+		for i = 1, 60 do
+			local okU, v = pcall(debug.getupvalue, f, i)
+			if not okU then break end
+			ups[i] = v; n = i
+		end
+		for i = 1, n - 3 do
+			if typeof(ups[i]) == "RaycastParams" and type(ups[i + 1]) == "number" and type(ups[i + 2]) == "boolean" and type(ups[i + 3]) == "number" then
+				Link.sim, Link.coll, Link.hoverHold, Link.lastKey = f, i + 1, i + 2, i + 3
+			end
+		end
+		for i = 1, n do
+			local v = ups[i]
+			if type(v) == "table" then
+				if rawget(v, "CollectiveRate") then Link.cfg = v end
+				if type(rawget(v, "CollectiveFor")) == "function" and type(rawget(v, "Prepare")) == "function" then Link.flight = v end
+			end
+		end
+	end
 	Link.action = (fromKa.onAction or {})[1]
 	if not guide then Link.why = "guideATGM not found (" .. Link.counts .. ")"; return false end
 	Link.guide = guide
@@ -379,6 +399,7 @@ end
 local function wrap(a) return (a + math.pi) % (2 * math.pi) - math.pi end
 local function yawOf(v) return math.atan2(-v.X, -v.Z) end
 local MOUSE_RAD = 0.0026
+local ap = { integ = 0, coll = nil }
 
 -- point the flight aim: yaw = heading, look pitch chosen so the sim's nose pitch (asin(look.Y) * 0.85) = noseCmd
 local function steer(yaw, noseCmd)
@@ -398,6 +419,34 @@ local function steer(yaw, noseCmd)
 	if math.abs(dy) < 0.5 then dy = 0 end
 	if (dx ~= 0 or dy ~= 0) and canMouse() then pcall(mousemoverel, dx, dy) end
 	return "Mouse"
+end
+
+-- COLLECTIVE (direct) -------------------------------------------------------------------------------------------------------------
+local function setCollective(vzWant, vz, dt)
+	if not (Link.sim and Link.coll and Link.cfg and Link.flight and Link.cfg.Mass) then return false end
+	local root = cur.root
+	local st = linkSession() or {}
+	local rot = root.CFrame.Rotation
+	local rho = 1.225
+	if type(Link.cfg.Density) == "function" then
+		local okD, d = pcall(Link.cfg.Density, root.Position.Y * SM)
+		if okD and type(d) == "number" then rho = d end
+	end
+	local sc = { rot = rot, v = root.AssemblyLinearVelocity * SM, rho = rho, rpm = math.max(tonumber(st.rpm) or 1, 0.3) }
+	if not pcall(Link.flight.Prepare, Link.cfg, sc) then return false end
+	local accel = math.clamp((vzWant - vz) * 1.5, -6, 8)
+	local thrust = Link.cfg.Mass * (9.81 + accel) / math.max(rot.UpVector.Y, 0.5)
+	local ok, c = pcall(Link.flight.CollectiveFor, Link.cfg, st, sc, thrust)
+	if not (ok and type(c) == "number" and c == c) then return false end
+	local okR, now = pcall(debug.getupvalue, Link.sim, Link.coll)
+	now = (okR and type(now) == "number") and now or c
+	local new = math.clamp(now + (c - now) * (1 - math.exp(-dt / 0.2)), 0, 1)
+	local okW = pcall(debug.setupvalue, Link.sim, Link.coll, new)
+	pcall(debug.setupvalue, Link.sim, Link.hoverHold, false)
+	pcall(debug.setupvalue, Link.sim, Link.lastKey, os.clock())
+	if not okW then Link.sim = nil end
+	ap.coll = new
+	return okW
 end
 
 -- AUTOPILOT ---------------------------------------------------------------------------------------------------------------------
@@ -420,7 +469,7 @@ local function groundY(x, z, top)
 	return hit and hit.Position.Y or nil
 end
 
-local ap = { integ = 0, lastMode = nil }
+ap.integ = 0
 local function resetAp() ap.integ = 0 end
 
 local LOOKAHEAD = { 0, 0.6, 1.2, 2, 3, 4.5 }
@@ -492,8 +541,15 @@ local function fly(c, dt)
 		down = vz > vzWant + 0.6
 	end
 	if agl < 8 and vz < -2 then up, down = true, false end -- about to touch down: pull up whatever the plan says
-	hold(Enum.KeyCode.W, up)
-	hold(Enum.KeyCode.S, down and not up)
+	if agl < 8 and vz < -2 then vzWant = math.max(vzWant, 4) end
+	local direct = setCollective(vzWant, vz, dt)
+	if direct then
+		hold(Enum.KeyCode.W, false); hold(Enum.KeyCode.S, false)
+	else
+		hold(Enum.KeyCode.W, up)
+		hold(Enum.KeyCode.S, down and not up)
+	end
+	how = how .. (direct and (", coll %d%%"):format((ap.coll or 0) * 100) or ", W/S keys")
 
 	Heli.APInfo = ("AP %s: %s%d km/h (want %d), agl %d m (%+d to go)%s"):format(how,
 		c and ("%d st to target, "):format(dist) or "holding, ",
@@ -502,6 +558,14 @@ end
 
 -- AUTO FIRE ---------------------------------------------------------------------------------------------------------------------
 local gunOn, lastIgla, lastAtgm = false, 0, 0
+local heat, cooling, heatAt = 0, false, os.clock()
+local function updateHeat()
+	local now = os.clock()
+	local dt = math.min(now - heatAt, 0.25)
+	heatAt = now
+	heat = gunOn and heat + dt or math.max(0, heat - dt * 0.5)
+	if heat >= 4.3 then cooling = true elseif heat <= 1.5 then cooling = false end
+end
 local function setGun(on)
 	if gunOn == on or not remote then return end
 	gunOn = on
@@ -532,7 +596,8 @@ local function autoFire(c)
 	local inCone = dir:Dot(root.CFrame.LookVector) >= Heli.GunCone
 	local sight = inSight(o, c)
 	local reloading = (heli:GetAttribute("GunReloadUntil") or 0) > workspace:GetServerTimeNow()
-	setGun(Heli.AutoGun and inCone and sight and dist <= Heli.GunRange and not reloading and (heli:GetAttribute("AmmoGUN") or 0) > 0)
+	updateHeat()
+	setGun(Heli.AutoGun and inCone and sight and dist <= Heli.GunRange and not reloading and not cooling and (heli:GetAttribute("AmmoGUN") or 0) > 0)
 	local now = os.clock()
 	if Heli.AutoIgla and c.air and sight and dist <= IGLA_RANGE and dist > 60 and now - lastIgla > 2.5 and (heli:GetAttribute("AmmoIGLA") or 0) > 0 then
 		lastIgla = now
@@ -673,8 +738,9 @@ local function step(dt)
 	local nose = cur.root.CFrame.LookVector
 	local off = angleTo(nose, locked.pos - o)
 	local inCone = nose:Dot((locked.pos - o).Unit) >= Heli.GunCone
-	Heli.Info = ("-> %s%s%s  %d st  %.0f° off nose%s%s%s%s"):format(locked.name, locked.air and " [air]" or "", forced and " [picked]" or "",
-		dist, off, inCone and "" or "  TURN TOWARD IT", locking and "  GUN LOCKED" or "", gunOn and "  FIRING" or "", tail)
+	Heli.Info = ("-> %s%s%s  %d st  %.0f° off nose%s%s%s%s%s"):format(locked.name, locked.air and " [air]" or "", forced and " [picked]" or "",
+		dist, off, inCone and "" or "  TURN TOWARD IT", locking and "  GUN LOCKED" or "", gunOn and "  FIRING" or "",
+		cooling and "  (gun cooling)" or "", tail)
 end
 
 -- THE HOOK ----------------------------------------------------------------------------------------------------------------------
@@ -728,7 +794,8 @@ end
 
 function Heli.LinkInfo()
 	if Link.guide then
-		return "Direct (linked)" .. (Link.keys and "" or ", W/S by virtual keys") .. (Link.action and "" or ", no key handler")
+		return "Direct (linked)" .. (Link.sim and Link.cfg and Link.flight and ", collective direct" or Link.keys and ", W/S via key table" or ", W/S by virtual keys")
+			.. (Link.action and "" or ", no key handler")
 	end
 	return "Mouse fallback: " .. Link.why
 end
@@ -753,7 +820,9 @@ function Heli.Diag()
 		"link: " .. Heli.LinkInfo() .. " | " .. Link.counts,
 		("heli: %s | Ka52Debug: %s | FlyingKA52: %s"):format(heli and heli:GetFullName() or "none", tostring(lp:GetAttribute("Ka52Debug")),
 			tostring(lp:GetAttribute("FlyingKA52"))),
-		("view: %s | state: %s | keys: %s"):format(viewMode(), tostring(linkSession() ~= nil), tostring(Link.keys ~= nil)),
+		("view: %s | state: %s | keys: %s | sim: %s coll@%s cfg %s flight %s | coll now %s | heat %.1f"):format(viewMode(), tostring(linkSession() ~= nil),
+			tostring(Link.keys ~= nil), tostring(Link.sim ~= nil), tostring(Link.coll), tostring(Link.cfg ~= nil), tostring(Link.flight ~= nil),
+			tostring(ap.coll), heat),
 		"target: " .. (cur.target and cur.target.name or "none") .. " | missiles: " .. Missiles.Count(),
 		"info: " .. tostring(Heli.Info),
 		"last error: " .. tostring(Heli.LastError),

@@ -87,7 +87,7 @@ return function(ctx)
 		local okE, ex = pcall(function() return identifyexecutor and table.concat({ identifyexecutor() }, " ") end)
 		add("executor: " .. tostring(okE and ex or "unknown"))
 		local caps = {}
-		for _, n in ipairs({ "getgc", "writefile", "getcustomasset", "gethui", "setclipboard", "getconnections", "hookmetamethod", "mouse1press", "mouse1click", "mousemoverel", "decompile" }) do
+		for _, n in ipairs({ "getgc", "writefile", "getcustomasset", "gethui", "setclipboard", "getconnections", "hookmetamethod", "mouse1press", "mouse1click", "mousemoverel", "decompile", "debug.getupvalue", "debug.setupvalue", "debug.info" }) do
 			local ok2, v = pcall(function() return loadstring("return " .. n)() end)
 			caps[#caps + 1] = n .. "=" .. tostring(ok2 and v ~= nil)
 		end
@@ -95,6 +95,9 @@ return function(ctx)
 		add(("place=%s players=%d"):format(tostring(game.PlaceId), #game:GetService("Players"):GetPlayers()))
 		add("status: autopilot=" .. tostring(Pilot.Info) .. " | missiles=" .. tostring(Pilot.MissileInfo()) .. " | esp=" .. tostring(ESP.Info))
 		add("start errors: " .. (#ctx.startErrors == 0 and "none" or table.concat(ctx.startErrors, " ; ")))
+		local okH, hd = pcall(function() return __import("heli/ka52").Diag() end)
+		add("--- ka52 ---")
+		add(okH and hd or ("ka52 diag failed: " .. tostring(hd)))
 		local txt = table.concat(L, string.char(10))
 		pcall(function() setclipboard(txt) end)
 		win:Notify("Diagnostics copied", 3)

@@ -92,6 +92,31 @@ local function hook()
 	end
 end
 
+-- Ka-52 missiles (decompiled Ka52Client OnClientEvent, 2026-11-29): Remote("Missile", id, kind, launchCF, launchVel, carrierHeli)
+-- ("Track", id, pos, dir) server corrections, ("MissileEnd", id, pos). Kinds IGLA / ATGM / ROCKET (rockets are not homing).
+local function hookKa52()
+	local ka = RS:FindFirstChild("Ka52System")
+	local remote = ka and ka:FindFirstChild("Remote")
+	if not remote then return end
+	local SPEED = { IGLA = 1250, ATGM = 1200 }
+	conns[#conns + 1] = remote.OnClientEvent:Connect(function(name, id, a, b, c, d)
+		if name == "Missile" and typeof(b) == "CFrame" and SPEED[a] then
+			Missiles.List[id] = {
+				pos = b.Position, vel = typeof(c) == "Vector3" and c.Magnitude > 50 and c or b.LookVector * SPEED[a],
+				t = os.clock(), seen = os.clock(), born = os.clock(), ka52 = true, kind = a == "IGLA" and "Igla" or "Vikhr",
+				carrier = typeof(d) == "Instance" and d or nil,
+			}
+		elseif name == "Track" and Missiles.List[id] and Missiles.List[id].ka52 then
+			local m = Missiles.List[id]
+			m.pos = posOf(a) or m.pos
+			if typeof(b) == "Vector3" and b.Magnitude > 0 then m.vel = b.Unit * math.max(m.vel.Magnitude, 1250) end
+			m.t, m.seen = os.clock(), os.clock()
+		elseif name == "MissileEnd" then
+			Missiles.List[id] = nil
+		end
+	end)
+end
+
 -- Su-27 missiles: read the game's own client sim each frame; if it is not there, coast on the last velocity
 local function refreshSu27(m, id, now)
 	local st = Missiles.Fx and Missiles.Fx.Get and select(2, pcall(Missiles.Fx.Get, id))
@@ -107,6 +132,7 @@ end
 -- the most urgent missile coming at pos (moving at myVel): returns m, timeToClosest, missDistance
 -- threat = closing, homing on us, and closest approach within `horizon` seconds. A Su-27 missile counts only when its target
 -- is myDrone (we know who it is chasing); the rest are judged by where their nose points.
+-- myDrone: the model, or a function(targetModel) -> bool (the heli uses that: the game also aims at a proxy model)
 function Missiles.Threat(pos, myVel, horizon, myDrone)
 	local now = os.clock()
 	local best, bestT, bestMiss
@@ -115,7 +141,13 @@ function Missiles.Threat(pos, myVel, horizon, myDrone)
 			refreshSu27(m, id, now)
 			if now - m.born > 15 then Missiles.List[id] = nil end -- MissileEnd missed (Life is 7-11 s)
 		end
-		if m.su27 and m.target ~= myDrone then
+		local mine = m.target and (type(myDrone) == "function" and myDrone(m.target) or m.target == myDrone)
+		if m.ka52 and now - m.born > 10 then
+			Missiles.List[id] = nil -- MissileEnd missed (Igla Life 7 s, Vikhr 9 s)
+		elseif m.ka52 and now - m.seen > 0.05 then
+			m.pos = m.pos + m.vel * (now - m.t); m.t, m.seen = now, now -- coast between Track updates
+		end
+		if m.su27 and not mine then
 			-- chasing someone else: ignore (still listed in the count)
 		elseif now - m.seen > 1.5 then
 			Missiles.List[id] = nil -- stopped streaming: gone
@@ -129,7 +161,7 @@ function Missiles.Threat(pos, myVel, horizon, myDrone)
 				local nose = m.vel.Unit:Dot(rel.Unit)
 				-- once flagged, keep it while it is still roughly coming our way: a missile leading a beaming drone points at
 				-- the intercept point, well off our position, and dropping it mid-dodge would fly us straight back into it
-				local homing = m.su27 or nose > 0.82 or miss < 40 or (m.flagged and nose > 0.3)
+				local homing = m.su27 or (m.ka52 and nose > 0.6) or nose > 0.82 or miss < 40 or (m.flagged and nose > 0.3)
 				if t <= horizon and homing and (not bestT or t < bestT) then
 					best, bestT, bestMiss = m, t, miss
 				end
@@ -147,7 +179,7 @@ function Missiles.Count()
 end
 
 function Missiles.Start()
-	if #conns == 0 then pcall(hook) end
+	if #conns == 0 then pcall(hook); pcall(hookKa52) end
 end
 
 function Missiles.Destroy()

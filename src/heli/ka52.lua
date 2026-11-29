@@ -19,6 +19,7 @@ local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
 local VIM = game:GetService("VirtualInputManager")
 local lp = Players.LocalPlayer
+local Missiles = __import("drone/missiles")
 
 local Heli = {
 	Enabled = false, AutoAcquire = true, Targets = "Both", AimAt = "Torso", Lead = true,
@@ -27,6 +28,11 @@ local Heli = {
 	AutoGun = true, GunRange = 2500, AutoIgla = true, AutoAtgm = false,
 	-- autopilot: flies to Standoff from the target with the nose on it, CruiseAgl over the highest ground ahead
 	Autopilot = false, Standoff = 700, CruiseAgl = 45, MaxKmh = 280, Climb = 12, Sink = 7,
+	APGunner = true,  -- the autopilot switches to gunner view: the real gun stays locked on while it flies
+	APFire = true,    -- the autopilot fires (cannon / Igla / Vikhr settings of the aim card) even when that card is off
+	AimLock = true,   -- gunner view: point the real gunner aim at the target (exact, tracers included)
+	-- auto flares: any missile homing on us (SAMs, Su-27 R-27ER / R-73, enemy Ka-52 Iglas) within FlareLead seconds
+	AutoFlares = false, FlareLead = 2.5, FlaresPerMissile = 3, FlareGap = 0.35,
 	-- Forced: a player picked in the menu list; locked whatever the range / cone, on foot or in any aircraft they own
 	Forced = nil,
 	Target = nil, Info = "off", APInfo = nil,
@@ -220,79 +226,83 @@ function Heli.TagFor(plr)
 	return "ENEMY", Color3.fromRGB(255, 110, 95)
 end
 
--- FLIGHT LINK (Ka52Client.simulate upvalues) --------------------------------------------------------------------------------------
-local Link = { fn = nil, aim = nil, keys = nil, keep = nil, mode = nil, sess = nil, tried = -10, why = "not searched yet" }
+-- FLIGHT LINK (Ka52Client locals) -------------------------------------------------------------------------------------------------
+-- One getgc pass finds three local functions of Ka52Client by debug name + source:
+--   guideATGM: its upvalues are exactly (state, view mode, gunner aim CFrame, flight aim CFrame) -> we read / write those
+--   simulate:  upvalues 1 / 2 = held-key table / keep table (a key stays held while keep[key] is set, no real key needed)
+--   onAction:  the game's key handler; called with a fake input for T (gunner view) and F (flare), same as pressing the key
+local Link = { guide = nil, keys = nil, keep = nil, action = nil, tried = -10, why = "not searched yet", counts = "" }
 local KEEP_TAG = "scrdsx-ap"
+local MODES = { tp = true, pilot = true, gunner = true }
+local UP_STATE, UP_MODE, UP_GUN, UP_AIM = 1, 2, 3, 4
 
-local function upv(i)
-	local ok, v = pcall(debug.getupvalue, Link.fn, i)
+local function gup(i)
+	if not Link.guide then return nil end
+	local ok, v = pcall(debug.getupvalue, Link.guide, i)
 	if ok then return v end
 	return nil
 end
+local function gset(i, v)
+	if not Link.guide then return false end
+	local ok = pcall(debug.setupvalue, Link.guide, i, v)
+	if not ok then Link.guide = nil; Link.why = "setupvalue failed, searching again" end
+	return ok
+end
 
-local function scanSimulate(f)
-	local okU, ups = pcall(debug.getupvalues, f)
-	if not (okU and type(ups) == "table") then return nil end
-	local r = {}
-	for i, v in pairs(ups) do
-		if typeof(v) == "CFrame" then
-			if r.aim then return nil end -- more than one CFrame: not the function we know
-			r.aim = i
-		elseif type(v) == "string" and (v == "tp" or v == "pilot" or v == "gunner") then
-			r.mode = i
-		elseif type(v) == "table" and rawget(v, "heli") ~= nil and rawget(v, "rot") ~= nil then
-			r.sess = i
-		end
-	end
-	-- the held-key table and the "keep" table are the first two upvalues (first used at the top of simulate)
-	if not (r.aim and type(ups[1]) == "table" and type(ups[2]) == "table" and rawget(ups[1], "CollectiveRate") == nil) then return nil end
-	r.keys, r.keep = ups[1], ups[2] -- the tables themselves (copied upvalues: same table for the life of the script)
-	return r
+local function guideOk(f)
+	local ok1, mode = pcall(debug.getupvalue, f, UP_MODE)
+	local ok2, gun = pcall(debug.getupvalue, f, UP_GUN)
+	local ok3, aim = pcall(debug.getupvalue, f, UP_AIM)
+	return ok1 and ok2 and ok3 and type(mode) == "string" and MODES[mode] and typeof(gun) == "CFrame" and typeof(aim) == "CFrame"
+end
+
+local function simOk(f)
+	local ok1, a = pcall(debug.getupvalue, f, 1)
+	local ok2, b = pcall(debug.getupvalue, f, 2)
+	return ok1 and ok2 and type(a) == "table" and type(b) == "table" and rawget(a, "CollectiveRate") == nil and a ~= b
 end
 
 local function findLink()
-	if Link.fn then return true end
+	if Link.guide then return true end
 	if os.clock() - Link.tried < 4 then return false end
 	Link.tried = os.clock()
-	if not (getgc and debug and debug.getupvalues and debug.getupvalue and debug.setupvalue and debug.info) then
-		Link.why = "executor lacks getgc / debug.setupvalue"
+	if not (getgc and debug and debug.getupvalue and debug.setupvalue and debug.info) then
+		Link.why = "executor lacks getgc / debug.getupvalue / debug.setupvalue"
 		return false
 	end
 	local ok, objs = pcall(getgc, false)
 	if not (ok and type(objs) == "table") then Link.why = "getgc failed"; return false end
+	local want = { guideATGM = true, simulate = true, onAction = true }
+	local named, fromKa = {}, {}
 	for _, f in ipairs(objs) do
-		if type(f) == "function" and (not islclosure or islclosure(f)) then
+		if type(f) == "function" then
 			local okn, name = pcall(debug.info, f, "n")
-			if okn and name == "simulate" then
+			if okn and want[name] then
+				named[name] = (named[name] or 0) + 1
 				local oks, src = pcall(debug.info, f, "s")
 				if oks and type(src) == "string" and src:find("Ka52", 1, true) then
-					local r = scanSimulate(f)
-					if r then
-						Link.fn, Link.aim, Link.keys, Link.keep, Link.mode, Link.sess = f, r.aim, r.keys, r.keep, r.mode, r.sess
-						Link.why = "linked"
-						return true
-					end
+					fromKa[name] = fromKa[name] or {}
+					table.insert(fromKa[name], f)
 				end
 			end
 		end
 	end
-	Link.why = "Ka52Client.simulate not found"
-	return false
-end
-
-local function linkSession()
-	if Link.sess then
-		local s = upv(Link.sess)
-		if type(s) == "table" and rawget(s, "heli") then return s end
-	end
-	-- the state upvalue is nil while not flying, so its index is found the first time it is set
-	local ok, ups = pcall(debug.getupvalues, Link.fn)
-	if ok and type(ups) == "table" then
-		for i, v in pairs(ups) do
-			if type(v) == "table" and rawget(v, "heli") ~= nil and rawget(v, "rot") ~= nil then Link.sess = i; return v end
+	Link.counts = ("getgc %d | guideATGM %d/%d, simulate %d/%d, onAction %d/%d (Ka52 / any)"):format(#objs,
+		#(fromKa.guideATGM or {}), named.guideATGM or 0, #(fromKa.simulate or {}), named.simulate or 0, #(fromKa.onAction or {}), named.onAction or 0)
+	-- several copies can sit in the GC (old script runs): take the live one, i.e. the one holding the flying state
+	local guide
+	for _, f in ipairs(fromKa.guideATGM or {}) do
+		if guideOk(f) then
+			local okS, st = pcall(debug.getupvalue, f, UP_STATE)
+			if not guide or (okS and st ~= nil) then guide = f end
 		end
 	end
-	return nil
+	for _, f in ipairs(fromKa.simulate or {}) do if simOk(f) then Link.keys, Link.keep = debug.getupvalue(f, 1), debug.getupvalue(f, 2) end end
+	Link.action = (fromKa.onAction or {})[1]
+	if not guide then Link.why = "guideATGM not found (" .. Link.counts .. ")"; return false end
+	Link.guide = guide
+	Link.why = "linked"
+	return true
 end
 
 local function debugField(name) -- the game's own "Ka52Debug" player attribute (V km/h, agl m, mode)
@@ -301,11 +311,26 @@ local function debugField(name) -- the game's own "Ka52Debug" player attribute (
 end
 
 local function viewMode()
-	if Link.fn and Link.mode then
-		local m = upv(Link.mode)
-		if type(m) == "string" then return m end
-	end
+	local m = gup(UP_MODE)
+	if type(m) == "string" then return m end
 	return debugField("mode") or "tp"
+end
+
+local function linkSession()
+	local s = gup(UP_STATE)
+	return type(s) == "table" and s or nil
+end
+
+-- press a game key once: through the game's own handler when linked, else a virtual key press
+local function tapKey(key)
+	if Link.action and linkSession() then
+		local ok = pcall(Link.action, nil, Enum.UserInputState.Begin, { KeyCode = key, UserInputType = Enum.UserInputType.Keyboard })
+		pcall(Link.action, nil, Enum.UserInputState.End, { KeyCode = key, UserInputType = Enum.UserInputType.Keyboard })
+		if ok then return true end
+	end
+	pcall(function() VIM:SendKeyEvent(true, key, false, game) end)
+	task.delay(0.05, function() pcall(function() VIM:SendKeyEvent(false, key, false, game) end) end)
+	return false
 end
 
 -- CONTROLS: Direct (link) or Mouse (fallback) ----------------------------------------------------------------------------------------
@@ -330,7 +355,7 @@ local function hold(key, down)
 		held[key] = nil
 		return
 	end
-	if Link.fn and linkKey(key, true) then held[key] = "link" else vimKey(key, true); held[key] = "vim" end
+	if linkKey(key, true) then held[key] = "link" else vimKey(key, true); held[key] = "vim" end
 end
 
 local function releaseKeys()
@@ -359,13 +384,10 @@ local MOUSE_RAD = 0.0026
 local function steer(yaw, noseCmd)
 	local lookPitch = math.clamp(noseCmd / 0.85, -1.2, 1.2)
 	local look = CFrame.fromEulerAnglesYXZ(lookPitch, yaw, 0).LookVector
-	if Link.fn then
-		local ok = pcall(debug.setupvalue, Link.fn, Link.aim, CFrame.lookAt(Vector3.zero, look, Vector3.yAxis))
-		if ok then
-			if viewMode() == "gunner" then local s = linkSession(); if s then s.flightAim = look end end
-			return "Direct"
-		end
-		Link.fn = nil; Link.why = "setupvalue failed, relinking"
+	if Link.guide and gset(UP_AIM, CFrame.lookAt(Vector3.zero, look, Vector3.yAxis)) then
+		-- gunner view flies on state.flightAim (frozen copy of the flight aim): keep that one current too
+		if viewMode() == "gunner" then local st = linkSession(); if st then st.flightAim = look end end
+		return "Direct"
 	end
 	-- Mouse: closed loop on the camera (third person follows the flight aim; gunner view freezes the flight, nothing to do)
 	if viewMode() == "gunner" then return "Mouse (gunner view: flight frozen, switch view)" end
@@ -528,64 +550,131 @@ local function stopAll()
 	resetAp()
 end
 
+-- GUNNER AIM LOCK ---------------------------------------------------------------------------------------------------------------
+-- in gunner view the game shoots along the gunner aim (its tracers too, and it sends that as ad): point it at the intercept
+-- point and the real gun hits, no packet rewriting needed. The game clamps it to the turret limits after us.
+local function lockGun(c)
+	if not (Link.guide and c and viewMode() == "gunner") then return false end
+	local o = gunOrigin()
+	local dir = intercept(o, cur.root.AssemblyLinearVelocity, c, GUN_SPEED)
+	return gset(UP_GUN, CFrame.lookAt(Vector3.zero, dir, Vector3.yAxis))
+end
+
+-- AUTO FLARES ---------------------------------------------------------------------------------------------------------------------
+local lastFlare, flareNote = 0, nil
+local function isMine(target)
+	if typeof(target) ~= "Instance" or not cur.heli then return false end
+	if target == cur.heli or target:IsDescendantOf(cur.heli) then return true end
+	-- the game keeps an invisible proxy model per heli (Ka52Proxy): a missile on that proxy is on us
+	if target:GetAttribute("Ka52Proxy") then
+		local ok, cf = pcall(target.GetPivot, target)
+		return ok and (cf.Position - cur.root.Position).Magnitude < 120
+	end
+	return false
+end
+
+local function flares()
+	local root = cur.root
+	local m, t = Missiles.Threat(root.Position, root.AssemblyLinearVelocity, Heli.FlareLead, isMine)
+	if not m then flareNote = nil; return end
+	local left = cur.heli:GetAttribute("Flares") or 0
+	m.flares = m.flares or 0
+	flareNote = ("%s in %.1f s, %d flares left"):format(m.kind or "missile", t, left)
+	if left <= 0 or m.flares >= Heli.FlaresPerMissile or os.clock() - lastFlare < Heli.FlareGap then return end
+	lastFlare = os.clock()
+	m.flares = m.flares + 1
+	-- linked: the game's own F handler (server Flare + the flare effect); else straight to the server
+	if not (Link.action and linkSession() and tapKey(Enum.KeyCode.F)) and remote then
+		pcall(function() remote:FireServer("Flare") end)
+	end
+end
+
+-- VIEW for the autopilot: gunner view keeps the real gun on target while the flight runs on flightAim
+local apSwitched = false
+local lastView = 0
+local function wantGunnerView(on)
+	if not (Link.guide and Link.action and linkSession()) or os.clock() - lastView < 0.8 then return end
+	local mode = viewMode()
+	if on and mode ~= "gunner" then
+		lastView = os.clock(); tapKey(Enum.KeyCode.T); apSwitched = true
+	elseif not on and apSwitched and mode == "gunner" then
+		lastView = os.clock(); tapKey(Enum.KeyCode.T); apSwitched = false
+	elseif not on then
+		apSwitched = false
+	end
+end
+
 local function step(dt)
 	cur.target = nil
-	local heli = Heli.Enabled and myHeli()
+	local active = Heli.Enabled or Heli.Autopilot or Heli.AutoFlares
+	local heli = active and myHeli()
 	cur.heli = heli or nil
 	cur.root = heli and (heli:FindFirstChild("Root") or heli.PrimaryPart) or nil
 	if not (heli and cur.root) then
 		Heli.Target = nil
 		showTarget(nil)
 		stopAll()
-		Heli.Info = Heli.Enabled and "waiting for your Ka-52" or "off"
+		apSwitched = false
+		Heli.Info = active and "waiting for your Ka-52 (get in the pilot seat)" or "off"
 		return
 	end
-	if Heli.Autopilot then findLink() end
-	local cam = workspace.CurrentCamera
-	local origin, look = cam.CFrame.Position, cam.CFrame.LookVector
-	local locked
-	local forced = Heli.Forced
+	findLink()
+	if Heli.AutoFlares then flares() else flareNote = nil end
+
+	local hunting = Heli.Enabled or Heli.Autopilot
+	local locked, forced, list = nil, Heli.Forced, {}
 	if forced and not forced.Parent then forced = nil; Heli.Forced = nil end
-	local list = candidates(heli)
-	if forced then
-		forcePick = false
-		locked = forcedEntry(forced, heli)
-		Heli.Target = locked and locked.key or nil
-	else
-		if Heli.Target then
-			for _, c in ipairs(list) do if c.key == Heli.Target then locked = c; break end end
-			if not locked then Heli.Target = nil end
-		end
-		if forcePick then
+	if hunting then
+		local cam = workspace.CurrentCamera
+		local origin, look = cam.CFrame.Position, cam.CFrame.LookVector
+		list = candidates(heli)
+		if forced then
 			forcePick = false
-			local c = pick(origin, look, list, true)
-			if c then locked = c; Heli.Target = c.key end
-		elseif not locked and (Heli.AutoAcquire or Heli.Autopilot) then
-			-- the autopilot hunts: anyone in range, not only inside the camera cone
-			local c = pick(origin, look, list, Heli.Autopilot)
-			if c then locked = c; Heli.Target = c.key end
+			locked = forcedEntry(forced, heli)
+			Heli.Target = locked and locked.key or nil
+		else
+			if Heli.Target then
+				for _, c in ipairs(list) do if c.key == Heli.Target then locked = c; break end end
+				if not locked then Heli.Target = nil end
+			end
+			if forcePick then
+				forcePick = false
+				local c = pick(origin, look, list, true)
+				if c then locked = c; Heli.Target = c.key end
+			elseif not locked and (Heli.AutoAcquire or Heli.Autopilot) then
+				-- the autopilot hunts: anyone in range, not only inside the camera cone
+				local c = pick(origin, look, list, Heli.Autopilot)
+				if c then locked = c; Heli.Target = c.key end
+			end
 		end
 	end
 	showTarget(locked and locked.key)
 	cur.target = locked
 
-	if Heli.Autopilot then fly(locked, dt) else releaseKeys(); resetAp(); Heli.APInfo = nil end
+	if Heli.Autopilot then
+		wantGunnerView(Heli.APGunner)
+		fly(locked, dt)
+	else
+		wantGunnerView(false)
+		releaseKeys(); resetAp(); Heli.APInfo = nil
+	end
+	local locking = locked and Heli.AimLock and lockGun(locked)
+
+	local tail = (Heli.APInfo and ("\n" .. Heli.APInfo) or "") .. (flareNote and ("\nMISSILE: " .. flareNote) or "")
 	if not locked then
 		setGun(false)
 		local why = forced and (forced.DisplayName .. ((lp.Team and forced.Team == lp.Team) and " is on your team" or " is dead / respawning"))
-		Heli.Info = (why and ("waiting: " .. why) or ("in Ka-52, %d enemies in range, no target"):format(#list))
-			.. (Heli.APInfo and ("\n" .. Heli.APInfo) or "")
+		Heli.Info = (why and ("waiting: " .. why) or hunting and ("in Ka-52, %d enemies in range, no target"):format(#list) or "flares only") .. tail
 		return
 	end
-	autoFire(locked)
+	if Heli.Enabled or (Heli.Autopilot and Heli.APFire) then autoFire(locked) else setGun(false) end
 	local o = gunOrigin()
 	local dist = (locked.pos - o).Magnitude
 	local nose = cur.root.CFrame.LookVector
 	local off = angleTo(nose, locked.pos - o)
 	local inCone = nose:Dot((locked.pos - o).Unit) >= Heli.GunCone
-	Heli.Info = ("-> %s%s%s  %d st  %.0f° off nose%s%s%s"):format(locked.name, locked.air and " [air]" or "", forced and " [picked]" or "",
-		dist, off, inCone and "" or "  TURN TOWARD IT", gunOn and "  FIRING" or "",
-		Heli.APInfo and ("\n" .. Heli.APInfo) or "")
+	Heli.Info = ("-> %s%s%s  %d st  %.0f° off nose%s%s%s%s"):format(locked.name, locked.air and " [air]" or "", forced and " [picked]" or "",
+		dist, off, inCone and "" or "  TURN TOWARD IT", locking and "  GUN LOCKED" or "", gunOn and "  FIRING" or "", tail)
 end
 
 -- THE HOOK ----------------------------------------------------------------------------------------------------------------------
@@ -600,13 +689,11 @@ end
 local hooked = false
 local function hook()
 	if hooked or not (hookmetamethod and getnamecallmethod and newcclosure and checkcaller) then return false end
-	local ka = RS:FindFirstChild("Ka52System")
-	remote = ka and ka:FindFirstChild("Remote")
 	if not remote then return false end
 	hooked = true
 	local old
 	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-		if self == remote and Heli.Enabled and not checkcaller() and getnamecallmethod() == "FireServer" then
+		if self == remote and (Heli.Enabled or Heli.Autopilot) and not checkcaller() and getnamecallmethod() == "FireServer" then
 			local a = table.pack(...)
 			local what = a[1]
 			if what == "State" and type(a[2]) == "table" then
@@ -632,7 +719,7 @@ end
 -- fire an Igla at the current air target right now (no 1.4 s lock); ammo checked like the game does
 function Heli.IglaNow()
 	local c = cur.target
-	if not (Heli.Enabled and c and c.air and cur.heli and remote) then return "no air target" end
+	if not (c and c.air and cur.heli and remote) then return "no air target" end
 	if (cur.heli:GetAttribute("AmmoIGLA") or 0) <= 0 then return "no Igla left" end
 	if (c.pos - cur.root.Position).Magnitude > IGLA_RANGE then return "out of Igla range" end
 	remote:FireServer("Fire", "IGLA", nil, c.key)
@@ -640,26 +727,64 @@ function Heli.IglaNow()
 end
 
 function Heli.LinkInfo()
-	if Link.fn then return "Direct (linked to the flight sim)" end
+	if Link.guide then
+		return "Direct (linked)" .. (Link.keys and "" or ", W/S by virtual keys") .. (Link.action and "" or ", no key handler")
+	end
 	return "Mouse fallback: " .. Link.why
 end
 
--- one frame before the game's Ka52Flight (Camera - 1), so simulate reads this frame's controls
+function Heli.MissileInfo()
+	return ("%d in the air%s"):format(Missiles.Count(), flareNote and ("  |  " .. flareNote) or "")
+end
+
+-- everything needed to tell why something does not work, for the clipboard
+function Heli.Diag()
+	local function yn(v) return v and "y" or "n" end
+	local heli = myHeli()
+	local exec = "?"
+	if identifyexecutor then local ok, n = pcall(identifyexecutor); if ok then exec = tostring(n) end end
+	local lines = {
+		"Scrdsx Siege Ka-52 diag " .. os.date("!%Y-%m-%d %H:%M:%S") .. " UTC",
+		"executor: " .. exec,
+		("fns: getgc=%s hookmetamethod=%s mousemoverel=%s debug.getupvalue=%s debug.setupvalue=%s"):format(yn(getgc), yn(hookmetamethod),
+			yn(mousemoverel), yn(debug and debug.getupvalue), yn(debug and debug.setupvalue)),
+		("cards: aim=%s autopilot=%s flares=%s | hook=%s remote=%s"):format(tostring(Heli.Enabled), tostring(Heli.Autopilot),
+			tostring(Heli.AutoFlares), tostring(hooked), tostring(remote ~= nil)),
+		"link: " .. Heli.LinkInfo() .. " | " .. Link.counts,
+		("heli: %s | Ka52Debug: %s | FlyingKA52: %s"):format(heli and heli:GetFullName() or "none", tostring(lp:GetAttribute("Ka52Debug")),
+			tostring(lp:GetAttribute("FlyingKA52"))),
+		("view: %s | state: %s | keys: %s"):format(viewMode(), tostring(linkSession() ~= nil), tostring(Link.keys ~= nil)),
+		"target: " .. (cur.target and cur.target.name or "none") .. " | missiles: " .. Missiles.Count(),
+		"info: " .. tostring(Heli.Info),
+		"last error: " .. tostring(Heli.LastError),
+	}
+	return table.concat(lines, "\n")
+end
+
+-- one priority before the game's Ka52Flight (Camera - 1), so simulate reads this frame's controls
 local BIND = "ScrdsxKa52AP"
 local bound = false
 function Heli.Start()
 	if bound then return end
+	local ka = RS:FindFirstChild("Ka52System")
+	remote = ka and ka:FindFirstChild("Remote")
 	local ok, hooked_ = pcall(hook)
 	Heli.HookFailed = not (ok and hooked_)
+	Missiles.Start()
 	bound = true
 	RunService:BindToRenderStep(BIND, Enum.RenderPriority.Camera.Value - 2, function(dt)
 		local ok2, err = pcall(step, math.min(dt, 0.1))
-		if not ok2 and Heli.Info ~= "error" then Heli.Info = "error"; warn("[ka52] " .. tostring(err)) end
+		if not ok2 then
+			local e = tostring(err)
+			if Heli.LastError ~= e then warn("[ka52] " .. e) end
+			Heli.LastError = e
+			Heli.Info = "error: " .. e
+		end
 	end)
 end
 
 function Heli.Destroy()
-	Heli.Enabled = false
+	Heli.Enabled, Heli.Autopilot, Heli.AutoFlares = false, false, false
 	pcall(stopAll)
 	cur.target = nil
 	if bound then pcall(function() RunService:UnbindFromRenderStep(BIND) end); bound = false end

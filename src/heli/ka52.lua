@@ -287,12 +287,13 @@ local function findLink()
 	for _, f in ipairs(objs) do
 		if type(f) == "function" then
 			local okn, name = pcall(debug.info, f, "n")
-			if okn and want[name] then
-				named[name] = (named[name] or 0) + 1
+			if okn and (want[name] or name == "" or name == nil) then
+				if name and name ~= "" then named[name] = (named[name] or 0) + 1 end
 				local oks, src = pcall(debug.info, f, "s")
-				if oks and type(src) == "string" and src:find("Ka52", 1, true) then
-					fromKa[name] = fromKa[name] or {}
-					table.insert(fromKa[name], f)
+				if oks and type(src) == "string" and src:find("Ka52Client", 1, true) then
+					local key = (name and name ~= "") and name or "anon"
+					fromKa[key] = fromKa[key] or {}
+					table.insert(fromKa[key], f)
 				end
 			end
 		end
@@ -331,8 +332,77 @@ local function findLink()
 	Link.action = (fromKa.onAction or {})[1]
 	if not guide then Link.why = "guideATGM not found (" .. Link.counts .. ")"; return false end
 	Link.guide = guide
+	-- Every closure keeps its own reference to a captured local. Some executors' debug.setupvalue replaces the value in
+	-- that one closure only (diag 0.1.14: we wrote collective 0.25, the game still reported 1.00), so each variable is
+	-- written into every closure that uses it. Indices from the decompiled upvalue lists (simulate's matched: coll@9).
+	Link.slots = { aim = {}, gun = {}, coll = {}, hover = {}, lastKey = {} }
+	local function slot(name, f, i, kind)
+		local okV, v = pcall(debug.getupvalue, f, i)
+		if okV and (typeof(v) == kind or type(v) == kind) then table.insert(Link.slots[name], { f, i }) end
+	end
+	slot("aim", guide, UP_AIM, "CFrame"); slot("gun", guide, UP_GUN, "CFrame")
+	if Link.sim then
+		slot("aim", Link.sim, 20, "CFrame")
+		slot("coll", Link.sim, Link.coll, "number"); slot("hover", Link.sim, Link.hoverHold, "boolean"); slot("lastKey", Link.sim, Link.lastKey, "number")
+		for _, f in ipairs(fromKa.anon or {}) do
+			local okS, v5 = pcall(debug.getupvalue, f, 5)
+			local okM, v21 = pcall(debug.getupvalue, f, 21)
+			if okS and v5 == Link.sim and okM and type(v21) == "string" and MODES[v21] then
+				Link.render = f
+				slot("gun", f, 24, "CFrame"); slot("aim", f, 25, "CFrame"); slot("coll", f, 44, "number")
+				break
+			end
+		end
+	end
+	Link.counts = Link.counts .. (" | anon %d, render %s"):format(#(fromKa.anon or {}), tostring(Link.render ~= nil))
 	Link.why = "linked"
 	return true
+end
+
+local function bad(v)
+	if type(v) == "number" then return v ~= v or v == math.huge or v == -math.huge end
+	if typeof(v) == "CFrame" then local l = v.LookVector; return l.X ~= l.X or l.Y ~= l.Y or l.Z ~= l.Z end
+	if typeof(v) == "Vector3" then return v.X ~= v.X or v.Y ~= v.Y or v.Z ~= v.Z end
+	return false
+end
+
+-- write one game variable into every closure that holds it; never write NaN
+local function setShared(name, v)
+	if bad(v) or not (Link.slots and Link.slots[name]) then return false end
+	local any = false
+	for _, sl in ipairs(Link.slots[name]) do
+		if pcall(debug.setupvalue, sl[1], sl[2], v) then any = true end
+	end
+	return any
+end
+
+-- what each copy holds right now (diagnostics: do the copies agree?)
+local function readShared(name)
+	local out = {}
+	for _, sl in ipairs((Link.slots and Link.slots[name]) or {}) do
+		local ok, v = pcall(debug.getupvalue, sl[1], sl[2])
+		if typeof(v) == "CFrame" then v = ("yaw %.0f pitch %.0f"):format(math.deg(math.atan2(-v.LookVector.X, -v.LookVector.Z)), math.deg(math.asin(math.clamp(v.LookVector.Y, -1, 1))))
+		elseif type(v) == "number" then v = ("%.3f"):format(v) end
+		out[#out + 1] = ok and tostring(v) or "?"
+	end
+	return table.concat(out, " / ")
+end
+
+-- while the autopilot is off, keep every copy equal to the one the game itself updates (mouse -> render step's aim,
+-- collective -> simulate's), so the player's own controls still reach the sim after we wrote into it
+local function syncIdle()
+	if not Link.slots then return end
+	local function copy(name, owner)
+		if not owner then return end
+		for _, sl in ipairs(Link.slots[name]) do
+			if sl[1] == owner then
+				local ok, v = pcall(debug.getupvalue, sl[1], sl[2])
+				if ok and v ~= nil then setShared(name, v) end
+				return
+			end
+		end
+	end
+	copy("aim", Link.render); copy("gun", Link.render); copy("coll", Link.sim)
 end
 
 local function debugField(name) -- the game's own "Ka52Debug" player attribute (V km/h, agl m, mode)
@@ -415,7 +485,8 @@ local ap = { integ = 0, coll = nil }
 local function steer(yaw, noseCmd)
 	local lookPitch = math.clamp(noseCmd / 0.85, -1.2, 1.2)
 	local look = CFrame.fromEulerAnglesYXZ(lookPitch, yaw, 0).LookVector
-	if Link.guide and gset(UP_AIM, CFrame.lookAt(Vector3.zero, look, Vector3.yAxis)) then
+	if yaw ~= yaw or noseCmd ~= noseCmd then return "skipped (NaN)" end
+	if Link.guide and setShared("aim", CFrame.lookAt(Vector3.zero, look, Vector3.yAxis)) then
 		-- gunner view flies on state.flightAim (frozen copy of the flight aim): keep that one current too
 		if viewMode() == "gunner" then local st = linkSession(); if st then st.flightAim = look end end
 		return "Direct"
@@ -454,11 +525,12 @@ local function setCollective(vzWant, vz, dt)
 	ap.droop = cap < 1
 	c = math.min(c, cap)
 	local okR, now = pcall(debug.getupvalue, Link.sim, Link.coll)
-	now = (okR and type(now) == "number") and now or c
+	now = (okR and type(now) == "number" and not bad(now)) and now or c
 	local new = math.clamp(now + (c - now) * (1 - math.exp(-dt / 0.2)), 0, 1)
-	local okW = pcall(debug.setupvalue, Link.sim, Link.coll, new)
-	pcall(debug.setupvalue, Link.sim, Link.hoverHold, false)
-	pcall(debug.setupvalue, Link.sim, Link.lastKey, os.clock())
+	if bad(new) then return false end
+	local okW = setShared("coll", new)
+	setShared("hover", false)
+	setShared("lastKey", os.clock())
 	if not okW then Link.sim = nil end
 	ap.coll, ap.rpm = new, tonumber(st.rpm)
 	return okW
@@ -495,6 +567,11 @@ local LOOKAHEAD = { 0, 0.6, 1.2, 2, 3, 4.5 }
 local function fly(c, dt)
 	local root = cur.root
 	local pos, vel = root.Position, root.AssemblyLinearVelocity
+	if bad(pos) or bad(vel) or tostring(debugField("V")) == "nan" then
+		releaseKeys(); resetAp()
+		Heli.APInfo = "AP stopped: the game's flight state is NaN (respawn the heli)"
+		return
+	end
 	local nose = root.CFrame.LookVector
 	local hv = Vector3.new(vel.X, 0, vel.Z)
 	local noseFlat = Vector3.new(nose.X, 0, nose.Z)
@@ -647,7 +724,8 @@ local function lockGun(c)
 	if not (Link.guide and c and viewMode() == "gunner") then return false end
 	local o = gunOrigin()
 	local dir = intercept(o, cur.root.AssemblyLinearVelocity, c, GUN_SPEED)
-	return gset(UP_GUN, CFrame.lookAt(Vector3.zero, dir, Vector3.yAxis))
+	if bad(dir) then return false end
+	return setShared("gun", CFrame.lookAt(Vector3.zero, dir, Vector3.yAxis))
 end
 
 -- AUTO FLARES ---------------------------------------------------------------------------------------------------------------------
@@ -696,6 +774,7 @@ end
 
 local function step(dt)
 	cur.target = nil
+	if not Heli.Autopilot then pcall(syncIdle) end
 	local active = Heli.Enabled or Heli.Autopilot or Heli.AutoFlares
 	local heli = active and myHeli()
 	cur.heli = heli or nil
@@ -751,6 +830,10 @@ local function step(dt)
 		releaseKeys(); resetAp(); Heli.APInfo = nil
 	end
 	local locking = locked and Heli.AimLock and lockGun(locked)
+	Heli.LastFlight = ("%s | Ka52Debug %s | %s"):format(os.date("!%H:%M:%S"), tostring(lp:GetAttribute("Ka52Debug")), tostring(Heli.APInfo))
+	if Link.slots then
+		Heli.LastSlots = ("aim [%s] | gun [%s] | coll [%s]"):format(readShared("aim"), readShared("gun"), readShared("coll"))
+	end
 
 	local tail = (Heli.APInfo and ("\n" .. Heli.APInfo) or "") .. (flareNote and ("\nMISSILE: " .. flareNote) or "")
 	if not locked then
@@ -853,6 +936,9 @@ function Heli.Diag()
 		"target: " .. (cur.target and cur.target.name or "none") .. " | missiles: " .. Missiles.Count(),
 		"info: " .. tostring(Heli.Info),
 		"last error: " .. tostring(Heli.LastError),
+		"last in flight: " .. tostring(Heli.LastFlight),
+		"slots then: " .. tostring(Heli.LastSlots),
+		"slots now: " .. (Link.slots and ("aim [%s] | gun [%s] | coll [%s]"):format(readShared("aim"), readShared("gun"), readShared("coll")) or "none"),
 	}
 	return table.concat(lines, "\n")
 end

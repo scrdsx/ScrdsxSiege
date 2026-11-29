@@ -117,7 +117,7 @@ local function candidates(heli)
 					local owner = liveCraft(m, heli) and craftOwner(m)
 					local p = owner and enemyPlayer(owner) and craftPart(m)
 					if p then
-						list[#list + 1] = { key = m, pos = p.Position, vel = p.AssemblyLinearVelocity, air = true, plr = owner,
+						list[#list + 1] = { key = m, pos = p.Position, vel = p.AssemblyLinearVelocity, air = true, plr = owner, jet = fname == "Jets",
 							name = tostring(m:GetAttribute("DisplayName") or m:GetAttribute("ModelId") or m.Name) .. " (" .. owner.DisplayName .. ")" }
 					end
 				end
@@ -149,15 +149,25 @@ end
 
 local function angleTo(look, dir) return math.deg(math.acos(math.clamp(look:Dot(dir.Unit), -1, 1))) end
 
+-- the autopilot hunts at any range, but only what a Ka-52 can get to: nothing more than 2000 st above us,
+-- and jets only once they are close (a Su-27 at 30000 st was the pick before)
+local function reachable(c, origin)
+	if not Heli.Autopilot then return true end
+	if c.pos.Y - origin.Y > 2000 then return false end
+	if c.jet and (c.pos - origin).Magnitude > Heli.GunRange * 1.5 then return false end
+	return true
+end
+Heli.Reachable = reachable
+
 local function pick(origin, look, list, ignoreFov)
 	local best, bestScore
 	for _, c in ipairs(list) do
 		local d = c.pos - origin
 		local dist = d.Magnitude
-		if dist > 20 and (dist <= Heli.Range or Heli.Autopilot) then -- the autopilot hunts at any range
+		if dist > 20 and (dist <= Heli.Range or Heli.Autopilot) and reachable(c, origin) then
 			local ang = angleTo(look, d)
 			if ignoreFov or ang <= Heli.Fov then
-				local score = ang + dist * 0.002
+				local score = (ignoreFov and Heli.Autopilot) and dist or (ang + dist * 0.002)
 				if not bestScore or score < bestScore then best, bestScore = c, score end
 			end
 		end
@@ -307,7 +317,7 @@ local function findLink()
 		end
 		for i = 1, n - 3 do
 			if typeof(ups[i]) == "RaycastParams" and type(ups[i + 1]) == "number" and type(ups[i + 2]) == "boolean" and type(ups[i + 3]) == "number" then
-				Link.sim, Link.coll, Link.hoverHold, Link.lastKey = f, i + 1, i + 2, i + 3
+				Link.sim, Link.coll, Link.hoverHold, Link.lastKey, Link.ray = f, i + 1, i + 2, i + 3, ups[i]
 			end
 		end
 		for i = 1, n do
@@ -438,6 +448,11 @@ local function setCollective(vzWant, vz, dt)
 	local thrust = Link.cfg.Mass * (9.81 + accel) / math.max(rot.UpVector.Y, 0.5)
 	local ok, c = pcall(Link.flight.CollectiveFor, Link.cfg, st, sc, thrust)
 	if not (ok and type(c) == "number" and c == c) then return false end
+	-- never more pitch than the rotor speed can carry: 25 % below 80 % RPM, full from 95 %
+	local rpm = tonumber(st.rpm) or 1
+	local cap = 0.25 + 0.75 * math.clamp((rpm - 0.8) / 0.15, 0, 1)
+	ap.droop = cap < 1
+	c = math.min(c, cap)
 	local okR, now = pcall(debug.getupvalue, Link.sim, Link.coll)
 	now = (okR and type(now) == "number") and now or c
 	local new = math.clamp(now + (c - now) * (1 - math.exp(-dt / 0.2)), 0, 1)
@@ -445,7 +460,7 @@ local function setCollective(vzWant, vz, dt)
 	pcall(debug.setupvalue, Link.sim, Link.hoverHold, false)
 	pcall(debug.setupvalue, Link.sim, Link.lastKey, os.clock())
 	if not okW then Link.sim = nil end
-	ap.coll = new
+	ap.coll, ap.rpm = new, tonumber(st.rpm)
 	return okW
 end
 
@@ -464,8 +479,10 @@ local function refreshFilter(extra)
 	rayParams.FilterDescendantsInstances = list
 end
 
-local function groundY(x, z, top)
-	local hit = workspace:Raycast(Vector3.new(x, top, z), Vector3.new(0, -3000, 0), rayParams)
+local function groundY(x, z, top, low)
+	local params = Link.ray or rayParams
+	local hit = workspace:Raycast(Vector3.new(x, top, z), Vector3.new(0, -3000, 0), params)
+		or workspace:Raycast(Vector3.new(x, low, z), Vector3.new(0, -3000, 0), params)
 	return hit and hit.Position.Y or nil
 end
 
@@ -510,19 +527,26 @@ local function fly(c, dt)
 	refreshFilter()
 	local top = pos.Y + 600
 	local hs = math.max(hv.Magnitude, 25)
-	local gMax, gHere
+	-- under us: the game's own number (state.agl, metres, same ray it crashes you with); ahead: our samples
+	local st = linkSession()
+	local gameAgl = (st and tonumber(st.agl)) or tonumber(debugField("agl"))
+	local gHere = gameAgl and gameAgl < 5000 and (pos.Y - GEAR - gameAgl / SM) or nil
+	local gMax = gHere
 	for i, t in ipairs(LOOKAHEAD) do
-		local p = pos + hdg * hs * t
-		local g = groundY(p.X, p.Z, top)
-		if g then
-			gMax = gMax and math.max(gMax, g) or g
-			if i == 1 then gHere = g end
+		if i > 1 then
+			local p = pos + hdg * hs * t
+			local g = groundY(p.X, p.Z, top, pos.Y + 4)
+			if g then gMax = gMax and math.max(gMax, g) or g end
 		end
 	end
-	local wall = hv.Magnitude > 8 and workspace:Raycast(pos, hv.Unit * math.clamp(hv.Magnitude * 3, 120, 700), rayParams)
-	local wantY = (gMax or (pos.Y - GEAR - Heli.CruiseAgl / SM)) + GEAR + Heli.CruiseAgl / SM
+	if not gHere then gHere = groundY(pos.X, pos.Z, top, pos.Y + 4); gMax = gMax and gHere and math.max(gMax, gHere) or gMax or gHere end
+	local wall = hv.Magnitude > 8 and workspace:Raycast(pos, hv.Unit * math.clamp(hv.Magnitude * 3, 120, 700), Link.ray or rayParams)
+	local wantY = (gMax or (pos.Y - GEAR)) + GEAR + Heli.CruiseAgl / SM
 	if wall then wantY = math.max(wantY, wall.Position.Y + GEAR + 60); want = math.min(want, 8) end
-	local agl = gHere and (pos.Y - GEAR - gHere) * SM or (tonumber(debugField("agl")) or Heli.CruiseAgl)
+	local agl = gHere and (pos.Y - GEAR - gHere) * SM or 0
+	-- on the ground nothing but the collective works (the sim zeroes pitch / bank): no forward speed until we are up
+	local grounded = agl < 3
+	if grounded then want = 0 end
 
 	-- 3) speed through nose pitch: PI on forward speed (nose down = faster)
 	local have = hv:Dot(hdg) * SM
@@ -549,7 +573,8 @@ local function fly(c, dt)
 		hold(Enum.KeyCode.W, up)
 		hold(Enum.KeyCode.S, down and not up)
 	end
-	how = how .. (direct and (", coll %d%%"):format((ap.coll or 0) * 100) or ", W/S keys")
+	how = how .. (direct and (", coll %d%%, rpm %d%%%s"):format((ap.coll or 0) * 100, (ap.rpm or 0) * 100,
+		ap.droop and " (rotor spooling, holding pitch down)" or "") or ", W/S keys") .. (grounded and ", LIFTING OFF" or "")
 
 	Heli.APInfo = ("AP %s: %s%d km/h (want %d), agl %d m (%+d to go)%s"):format(how,
 		c and ("%d st to target, "):format(dist) or "holding, ",
@@ -700,6 +725,8 @@ local function step(dt)
 		else
 			if Heli.Target then
 				for _, c in ipairs(list) do if c.key == Heli.Target then locked = c; break end end
+				-- the autopilot lets go of what it cannot reach (the jet climbed away) and hunts something else
+				if locked and cur.root and not reachable(locked, cur.root.Position) then locked = nil end
 				if not locked then Heli.Target = nil end
 			end
 			if forcePick then
@@ -708,7 +735,7 @@ local function step(dt)
 				if c then locked = c; Heli.Target = c.key end
 			elseif not locked and (Heli.AutoAcquire or Heli.Autopilot) then
 				-- the autopilot hunts: anyone in range, not only inside the camera cone
-				local c = pick(origin, look, list, Heli.Autopilot)
+				local c = pick(Heli.Autopilot and cur.root.Position or origin, look, list, Heli.Autopilot)
 				if c then locked = c; Heli.Target = c.key end
 			end
 		end

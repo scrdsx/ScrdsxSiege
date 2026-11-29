@@ -154,7 +154,7 @@ local function pick(origin, look, list, ignoreFov)
 	for _, c in ipairs(list) do
 		local d = c.pos - origin
 		local dist = d.Magnitude
-		if dist > 20 and dist <= Heli.Range then
+		if dist > 20 and (dist <= Heli.Range or Heli.Autopilot) then -- the autopilot hunts at any range
 			local ang = angleTo(look, d)
 			if ignoreFov or ang <= Heli.Fov then
 				local score = ang + dist * 0.002
